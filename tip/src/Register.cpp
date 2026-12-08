@@ -14,15 +14,14 @@ using Microsoft::WRL::ComPtr;
 namespace fc {
 namespace {
 
-// M0 登錄的類別。之後實作對應功能時再加：
-//   GUID_TFCAT_TIPCAP_UIELEMENTENABLED（M1 候選視窗與 UILess 模式）
-//   GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT（M1 中英模式）
-//   GUID_TFCAT_TIPCAP_SECUREMODE（安全桌面，v1 不支援）
+// 登錄的類別。不登錄 GUID_TFCAT_TIPCAP_SECUREMODE：安全桌面（登入畫面、UAC）v1 不支援。
 const GUID* const kCategories[] = {
     &GUID_TFCAT_TIP_KEYBOARD,
     &GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
     &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    &GUID_TFCAT_TIPCAP_UIELEMENTENABLED,      // 候選清單 UI element（UILess 模式）
+    &GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,  // 以 conversion compartment 表示中英、全半形
 };
 
 bool ClsidKeyPath(wchar_t* buf, size_t cap) {

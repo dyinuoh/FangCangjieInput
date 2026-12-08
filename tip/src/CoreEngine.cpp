@@ -59,11 +59,13 @@ BOOL CALLBACK InitDict(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
-std::wstring ReadUtf16(size_t (*fn)(const FcEngine*, uint16_t*, size_t), const FcEngine* e) {
-    size_t n = fn(e, nullptr, 0);
+// 呼叫「回傳長度、寫入緩衝區」形式的函式，取回整個字串。
+template <class Fn>
+std::wstring ReadUtf16(Fn fn) {
+    size_t n = fn(nullptr, 0);
     std::wstring s(n, L'\0');
     if (n) {
-        size_t m = fn(e, reinterpret_cast<uint16_t*>(s.data()), n);
+        size_t m = fn(reinterpret_cast<uint16_t*>(s.data()), n);
         s.resize(m < n ? m : n);
     }
     return s;
@@ -95,12 +97,45 @@ bool CoreEngine::IsComposing() const noexcept { return fc_engine_is_composing(en
 
 void CoreEngine::Reset() noexcept { fc_engine_reset(engine_); }
 
-std::wstring CoreEngine::Preedit() const { return ReadUtf16(fc_engine_preedit, engine_); }
+uint32_t CoreEngine::Mode() const noexcept { return fc_engine_get_mode(engine_); }
+
+void CoreEngine::SetMode(uint32_t mode) noexcept { fc_engine_set_mode(engine_, mode); }
+
+std::wstring CoreEngine::Preedit() const {
+    return ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_preedit(engine_, b, c); });
+}
 
 std::wstring CoreEngine::TakeCommit() {
-    std::wstring s = ReadUtf16(fc_engine_commit, engine_);
+    std::wstring s = ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_commit(engine_, b, c); });
     fc_engine_clear_commit(engine_);
     return s;
+}
+
+CandidateSnapshot CoreEngine::Candidates() const {
+    CandidateSnapshot snap;
+    FcPageInfo info{};
+    fc_engine_page_info(engine_, &info);
+    if (info.total == 0) return snap;
+    snap.items.reserve(info.total);
+    for (uint32_t i = 0; i < info.total; ++i) {
+        snap.items.push_back(
+            ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_candidate(engine_, i, b, c); }));
+    }
+    snap.highlight = info.highlight;
+    snap.pageStart = info.page_start;
+    snap.pageLen = info.page_len;
+    snap.pageSize = info.page_size ? info.page_size : 9;
+    snap.highlightComment = ReadUtf16(
+        [&](uint16_t* b, size_t c) { return fc_engine_candidate_comment(engine_, info.highlight, b, c); });
+    return snap;
+}
+
+bool CoreEngine::SelectCandidate(size_t index) noexcept {
+    return fc_engine_select_candidate(engine_, index) != 0;
+}
+
+bool CoreEngine::SetHighlight(size_t index) noexcept {
+    return fc_engine_set_highlight(engine_, index) != 0;
 }
 
 void CoreEngine::ReleaseSharedDict() noexcept {
@@ -109,6 +144,46 @@ void CoreEngine::ReleaseSharedDict() noexcept {
         g_dict = nullptr;
     }
 }
+
+namespace {
+
+// 美式鍵盤：OEM 鍵與數字列的（不按 Shift, 按 Shift）字元。
+bool OemChar(WPARAM vk, bool shift, char* out) {
+    static const struct {
+        WPARAM vk;
+        char plain, shifted;
+    } kOem[] = {
+        {VK_OEM_1, ';', ':'},      {VK_OEM_PLUS, '=', '+'},  {VK_OEM_COMMA, ',', '<'},
+        {VK_OEM_MINUS, '-', '_'},  {VK_OEM_PERIOD, '.', '>'}, {VK_OEM_2, '/', '?'},
+        {VK_OEM_3, '`', '~'},      {VK_OEM_4, '[', '{'},     {VK_OEM_5, '\\', '|'},
+        {VK_OEM_6, ']', '}'},      {VK_OEM_7, '\'', '"'},
+    };
+    for (const auto& k : kOem) {
+        if (k.vk == vk) {
+            *out = shift ? k.shifted : k.plain;
+            return true;
+        }
+    }
+    if (vk >= '0' && vk <= '9') {
+        static const char kShiftedDigits[] = ")!@#$%^&*(";
+        *out = shift ? kShiftedDigits[vk - '0'] : static_cast<char>(vk);
+        return true;
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) {
+        *out = static_cast<char>('0' + (vk - VK_NUMPAD0));
+        return true;
+    }
+    switch (vk) {
+    case VK_MULTIPLY: *out = '*'; return true;
+    case VK_ADD: *out = '+'; return true;
+    case VK_SUBTRACT: *out = '-'; return true;
+    case VK_DECIMAL: *out = '.'; return true;
+    case VK_DIVIDE: *out = '/'; return true;
+    default: return false;
+    }
+}
+
+}  // namespace
 
 bool TranslateVirtualKey(WPARAM vk, FcKey* out) noexcept {
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -119,17 +194,28 @@ bool TranslateVirtualKey(WPARAM vk, FcKey* out) noexcept {
     FcKey k{};
     k.modifiers = (shift ? FC_MOD_SHIFT : 0) | (ctrl ? FC_MOD_CTRL : 0) | (alt ? FC_MOD_ALT : 0);
 
+    char ch = 0;
     if (vk >= 'A' && vk <= 'Z') {
-        k.kind = FC_KEY_LETTER;
-        k.letter = static_cast<uint32_t>('a' + (vk - 'A'));
-        // M0：Caps Lock 開啟時字母當英文（與按住 Shift 相同）。中英切換在 M1 做。
-        if (caps) k.modifiers |= FC_MOD_SHIFT;
+        k.kind = FC_KEY_CHAR;
+        // Shift 與 Caps Lock 擇一時為大寫：大寫字母在中文模式不組字，等於臨時打英文。
+        k.ch = static_cast<uint32_t>(((shift != caps) ? 'A' : 'a') + (vk - 'A'));
+    } else if (OemChar(vk, shift, &ch)) {
+        k.kind = FC_KEY_CHAR;
+        k.ch = static_cast<uint32_t>(ch);
     } else {
         switch (vk) {
         case VK_SPACE: k.kind = FC_KEY_SPACE; break;
         case VK_BACK: k.kind = FC_KEY_BACKSPACE; break;
         case VK_ESCAPE: k.kind = FC_KEY_ESCAPE; break;
         case VK_RETURN: k.kind = FC_KEY_ENTER; break;
+        case VK_UP: k.kind = FC_KEY_UP; break;
+        case VK_DOWN: k.kind = FC_KEY_DOWN; break;
+        case VK_LEFT: k.kind = FC_KEY_LEFT; break;
+        case VK_RIGHT: k.kind = FC_KEY_RIGHT; break;
+        case VK_PRIOR: k.kind = FC_KEY_PAGEUP; break;
+        case VK_NEXT: k.kind = FC_KEY_PAGEDOWN; break;
+        case VK_HOME: k.kind = FC_KEY_HOME; break;
+        case VK_END: k.kind = FC_KEY_END; break;
         // 修飾鍵與系統鍵本身永遠不攔。
         case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
         case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:

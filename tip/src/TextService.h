@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// 方倉的 TSF 文字服務。M0：接按鍵、維護組字區（顯示字根）、空白鍵送出首選字。
+// 方倉的 TSF 文字服務：接按鍵、維護組字區（顯示字根）、候選清單、中英與全半形模式。
 #pragma once
 
 #include <windows.h>
@@ -9,15 +9,20 @@
 #include <memory>
 #include <string>
 
+#include "CandidateListUI.h"
 #include "CoreEngine.h"
 
 namespace fc {
+
+class LangBarButton;
 
 class TextService final : public ITfTextInputProcessorEx,
                           public ITfThreadMgrEventSink,
                           public ITfKeyEventSink,
                           public ITfCompositionSink,
-                          public ITfDisplayAttributeProvider {
+                          public ITfDisplayAttributeProvider,
+                          public ITfCompartmentEventSink,
+                          public CandidateListOwner {
 public:
     static HRESULT CreateInstance(IUnknown* outer, REFIID riid, void** ppv);
 
@@ -53,27 +58,49 @@ public:
     STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) override;
     STDMETHODIMP GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) override;
 
+    // ITfCompartmentEventSink
+    STDMETHODIMP OnChange(REFGUID rguid) override;
+
+    // CandidateListOwner
+    void OnCandidateSelected(UINT index) override;
+    void OnCandidateHighlighted(UINT index) override;
+    void OnCandidateAborted() override;
+
 private:
     TextService();
     ~TextService();
 
     IUnknown* Self() { return static_cast<ITfTextInputProcessorEx*>(this); }
 
-    // 依引擎狀態更新文件：先送出 commit，再顯示 preedit（空字串表示結束組字）。
-    HRESULT UpdateDocument(ITfContext* ctx, const std::wstring& commit, const std::wstring& preedit);
+    // 依引擎目前狀態更新文件與候選清單：先送出 commit，再顯示 preedit（空字串表示結束組字）。
+    HRESULT UpdateDocument(ITfContext* ctx);
     // 取消組字（清空組字區文字），用於焦點切換與停用。
     void CancelComposition(bool allowAsync);
+    // 切換中英；ctx 用來送出切換時打到一半的碼。
+    void ToggleChinese(ITfContext* ctx);
+    // 模式改變後更新語言列與 conversion compartment。
+    void SyncModeToSystem();
+    bool KeyboardOpen() const;
 
     // 以下只能在 edit session 中呼叫。
     HRESULT StartComposition(TfEditCookie ec, ITfContext* ctx);
     HRESULT SetCompositionText(TfEditCookie ec, const std::wstring& text, bool inputAttribute);
     void EndComposition(TfEditCookie ec);
+    void UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap);
+
+    // compartment
+    HRESULT GetCompartmentDword(REFGUID guid, DWORD* value) const;
+    HRESULT SetCompartmentDword(REFGUID guid, DWORD value);
+    HRESULT AdviseCompartment(REFGUID guid, DWORD* cookie);
+    void UnadviseCompartment(REFGUID guid, DWORD* cookie);
 
     LONG ref_ = 1;
 
     Microsoft::WRL::ComPtr<ITfThreadMgr> threadMgr_;
     TfClientId clientId_ = TF_CLIENTID_NULL;
     DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
+    DWORD openCloseCookie_ = TF_INVALID_COOKIE;
+    DWORD conversionCookie_ = TF_INVALID_COOKIE;
     bool keySinkAdvised_ = false;
     TfGuidAtom inputAttrAtom_ = TF_INVALID_GUIDATOM;
 
@@ -81,6 +108,14 @@ private:
     Microsoft::WRL::ComPtr<ITfContext> compositionContext_;
 
     std::unique_ptr<CoreEngine> engine_;
+    CandidateListUI* candidateUi_ = nullptr;
+    LangBarButton* langBar_ = nullptr;
+    bool langBarAdded_ = false;
+
+    // 單按 Shift（按下到放開之間沒有別的鍵）切換中英。
+    bool shiftAlone_ = false;
+    // 正在把模式寫進 compartment，忽略自己引起的變更通知。
+    bool syncingMode_ = false;
 };
 
 }  // namespace fc

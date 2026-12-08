@@ -5,6 +5,7 @@
 
 #include <new>
 
+#include "CandidateWindow.h"
 #include "CoreEngine.h"
 #include "Globals.h"
 #include "Register.h"
@@ -76,7 +77,10 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         break;
     case DLL_PROCESS_DETACH:
         // 程序結束時（reserved != NULL）不做清理，交給作業系統回收。
-        if (!reserved) fc::CoreEngine::ReleaseSharedDict();
+        if (!reserved) {
+            fc::CoreEngine::ReleaseSharedDict();
+            fc::CandidateWindow::UnregisterClass();
+        }
         break;
     }
     return TRUE;

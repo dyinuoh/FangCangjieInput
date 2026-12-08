@@ -25,6 +25,10 @@ inline constexpr GUID GUID_FangCangProfile = {
 inline constexpr GUID GUID_FangCangDisplayAttributeInput = {
     0xea18fc01, 0x082c, 0x4253, {0x92, 0x99, 0x86, 0x7f, 0xbd, 0xd1, 0x2e, 0x75}};
 
+// {91D88DC9-D242-406D-BC1D-E6E9E7477E3B} 候選清單 UI element（UILess 模式用）。
+inline constexpr GUID GUID_FangCangCandidateUIElement = {
+    0x91d88dc9, 0xd242, 0x406d, {0xbc, 0x1d, 0xe6, 0xe9, 0xe7, 0x47, 0x7e, 0x3b}};
+
 // 繁體中文（台灣）0x0404。
 inline constexpr LANGID kLangId = MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL);
 

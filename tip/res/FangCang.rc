@@ -6,10 +6,14 @@
 LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL
 
 IDI_FANGCANG ICON "fangcang.ico"
+IDI_MODE_ZH_LIGHT ICON "mode_zh_light.ico"
+IDI_MODE_ZH_DARK ICON "mode_zh_dark.ico"
+IDI_MODE_EN_LIGHT ICON "mode_en_light.ico"
+IDI_MODE_EN_DARK ICON "mode_en_dark.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,0,1,0
- PRODUCTVERSION 0,0,1,0
+ FILEVERSION 0,0,2,0
+ PRODUCTVERSION 0,0,2,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -22,12 +26,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "方倉輸入法 contributors"
             VALUE "FileDescription", "方倉輸入法 TSF 文字服務"
-            VALUE "FileVersion", "0.0.1.0"
+            VALUE "FileVersion", "0.0.2.0"
             VALUE "InternalName", "FangCang.dll"
             VALUE "LegalCopyright", "GPL-3.0-or-later"
             VALUE "OriginalFilename", "FangCang.dll"
             VALUE "ProductName", "方倉輸入法"
-            VALUE "ProductVersion", "0.0.1 (M0)"
+            VALUE "ProductVersion", "0.0.2 (M1)"
         END
     END
     BLOCK "VarFileInfo"

@@ -32,11 +32,14 @@
   <ItemDefinitionGroup>
     <Link>
       <ModuleDefinitionFile>src\FangCang.def</ModuleDefinitionFile>
-      <AdditionalDependencies>$(CoreLibDir)fangcang_core.lib;ntdll.lib;userenv.lib;ws2_32.lib;dbghelp.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;shell32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(CoreLibDir)fangcang_core.lib;ntdll.lib;userenv.lib;ws2_32.lib;dbghelp.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;shell32.lib;user32.lib;d2d1.lib;dwrite.lib;dwmapi.lib;shcore.lib;uiautomationcore.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="src\CandidateListUI.cpp" />
+    <ClCompile Include="src\CandidateWindow.cpp" />
     <ClCompile Include="src\CoreEngine.cpp" />
+    <ClCompile Include="src\LangBarButton.cpp" />
     <ClCompile Include="src\DisplayAttribute.cpp" />
     <ClCompile Include="src\Dll.cpp" />
     <ClCompile Include="src\Probe.cpp" />
@@ -46,7 +49,10 @@
   <ItemGroup>
     <ClInclude Include="..\core\include\fangcang_core.h" />
     <ClInclude Include="res\resource.h" />
+    <ClInclude Include="src\CandidateListUI.h" />
+    <ClInclude Include="src\CandidateWindow.h" />
     <ClInclude Include="src\CoreEngine.h" />
+    <ClInclude Include="src\LangBarButton.h" />
     <ClInclude Include="src\DisplayAttribute.h" />
     <ClInclude Include="src\EditSession.h" />
     <ClInclude Include="src\Globals.h" />
@@ -59,6 +65,10 @@
     <ResourceCompile Include="res\FangCang.rc" />
     <None Include="src\FangCang.def" />
     <Image Include="res\fangcang.ico" />
+    <Image Include="res\mode_en_dark.ico" />
+    <Image Include="res\mode_en_light.ico" />
+    <Image Include="res\mode_zh_dark.ico" />
+    <Image Include="res\mode_zh_light.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 

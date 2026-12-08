@@ -11,32 +11,59 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::engine::{Engine, Key, KeyInput};
+use crate::engine::{Engine, Key, KeyInput, Mode, PAGE_SIZE};
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 1;
+pub const FC_ABI_VERSION: u32 = 2;
 
-pub const FC_KEY_LETTER: u32 = 1;
+pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
 pub const FC_KEY_BACKSPACE: u32 = 3;
 pub const FC_KEY_ESCAPE: u32 = 4;
 pub const FC_KEY_ENTER: u32 = 5;
 pub const FC_KEY_OTHER: u32 = 6;
+pub const FC_KEY_UP: u32 = 7;
+pub const FC_KEY_DOWN: u32 = 8;
+pub const FC_KEY_LEFT: u32 = 9;
+pub const FC_KEY_RIGHT: u32 = 10;
+pub const FC_KEY_PAGEUP: u32 = 11;
+pub const FC_KEY_PAGEDOWN: u32 = 12;
+pub const FC_KEY_HOME: u32 = 13;
+pub const FC_KEY_END: u32 = 14;
 
 pub const FC_MOD_SHIFT: u32 = 1;
 pub const FC_MOD_CTRL: u32 = 2;
 pub const FC_MOD_ALT: u32 = 4;
+
+pub const FC_MODE_CHINESE: u32 = 1;
+pub const FC_MODE_FULLWIDTH: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FcKey {
     /// FC_KEY_*。
     pub kind: u32,
-    /// kind 為 FC_KEY_LETTER 時的字母（'a'–'z'，大寫會轉小寫）。
-    pub letter: u32,
+    /// kind 為 FC_KEY_CHAR 時的 ASCII 字元（0x21–0x7E，已套用 Shift 與 Caps Lock）。
+    pub ch: u32,
     /// FC_MOD_* 的組合。
     pub modifiers: u32,
+}
+
+/// 候選清單目前的分頁狀態。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FcPageInfo {
+    /// 候選總數；0 表示不該顯示候選視窗。
+    pub total: u32,
+    /// 本頁第一個候選的絕對位置。
+    pub page_start: u32,
+    /// 本頁候選數。
+    pub page_len: u32,
+    /// 反白候選的絕對位置。
+    pub highlight: u32,
+    /// 每頁候選數上限。
+    pub page_size: u32,
 }
 
 /// 不透明型別：共用的系統詞庫（內部為 `Arc<Dict>`）。
@@ -51,14 +78,22 @@ fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
 
 fn to_key_input(k: &FcKey) -> KeyInput {
     let key = match k.kind {
-        FC_KEY_LETTER => match u8::try_from(k.letter) {
-            Ok(c) if c.is_ascii_alphabetic() => Key::Letter(c.to_ascii_lowercase()),
+        FC_KEY_CHAR => match char::from_u32(k.ch) {
+            Some(c) if ('!'..='~').contains(&c) => Key::Char(c),
             _ => Key::Other,
         },
         FC_KEY_SPACE => Key::Space,
         FC_KEY_BACKSPACE => Key::Backspace,
         FC_KEY_ESCAPE => Key::Escape,
         FC_KEY_ENTER => Key::Enter,
+        FC_KEY_UP => Key::Up,
+        FC_KEY_DOWN => Key::Down,
+        FC_KEY_LEFT => Key::Left,
+        FC_KEY_RIGHT => Key::Right,
+        FC_KEY_PAGEUP => Key::PageUp,
+        FC_KEY_PAGEDOWN => Key::PageDown,
+        FC_KEY_HOME => Key::Home,
+        FC_KEY_END => Key::End,
         _ => Key::Other,
     };
     KeyInput {
@@ -148,6 +183,36 @@ pub unsafe extern "C" fn fc_engine_set_table(engine: *mut FcEngine, table: u32) 
     })
 }
 
+/// 目前模式（FC_MODE_* 的組合）。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_get_mode(engine: *const FcEngine) -> u32 {
+    guard(0, || {
+        engine.as_ref().map_or(0, |e| {
+            let m = e.0.mode();
+            (if m.chinese { FC_MODE_CHINESE } else { 0 }) | (if m.full_width { FC_MODE_FULLWIDTH } else { 0 })
+        })
+    })
+}
+
+/// 設定模式。從中文切到英文時，打到一半的碼會當英文放進待送出文字。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_mode(engine: *mut FcEngine, mode: u32) {
+    guard((), || {
+        if let Some(e) = engine.as_mut() {
+            e.0.set_mode(Mode {
+                chinese: mode & FC_MODE_CHINESE != 0,
+                full_width: mode & FC_MODE_FULLWIDTH != 0,
+            });
+        }
+    })
+}
+
 /// 是否要吃這個鍵（不改變狀態）。1 = 吃。
 ///
 /// # Safety
@@ -219,16 +284,28 @@ pub unsafe extern "C" fn fc_engine_clear_commit(engine: *mut FcEngine) {
     })
 }
 
-/// 目前碼的候選數。
+/// 候選清單的分頁狀態；total 為 0 表示不該顯示候選視窗。
 ///
 /// # Safety
-/// `engine` 須為有效指標或 NULL。
+/// `engine` 須為有效指標或 NULL；`out` 須為有效指標或 NULL。
 #[no_mangle]
-pub unsafe extern "C" fn fc_engine_candidate_count(engine: *const FcEngine) -> usize {
-    guard(0, || engine.as_ref().map_or(0, |e| e.0.candidates().len()))
+pub unsafe extern "C" fn fc_engine_page_info(engine: *const FcEngine, out: *mut FcPageInfo) {
+    guard((), || {
+        let Some(out) = out.as_mut() else { return };
+        *out = FcPageInfo { page_size: PAGE_SIZE as u32, ..FcPageInfo::default() };
+        if let Some(e) = engine.as_ref() {
+            if e.0.candidates_visible() {
+                let (start, len) = e.0.page();
+                out.total = e.0.candidates().len() as u32;
+                out.page_start = start as u32;
+                out.page_len = len as u32;
+                out.highlight = e.0.highlight() as u32;
+            }
+        }
+    })
 }
 
-/// 第 index 個候選（從 0 起算）；超出範圍回傳 0。
+/// 第 index 個候選（絕對位置，從 0 起算）；超出範圍回傳 0。
 ///
 /// # Safety
 /// 同 fc_engine_preedit。
@@ -242,9 +319,41 @@ pub unsafe extern "C" fn fc_engine_candidate(
     guard(0, || {
         engine
             .as_ref()
-            .and_then(|e| e.0.candidates().get(index).map(|s| write_utf16(s, buf, cap)))
+            .and_then(|e| e.0.candidates().get(index).map(|c| write_utf16(&c.text, buf, cap)))
             .unwrap_or(0)
     })
+}
+
+/// 第 index 個候選的提示（倉頡字根）；符號沒有提示，回傳 0。
+///
+/// # Safety
+/// 同 fc_engine_preedit。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_candidate_comment(
+    engine: *const FcEngine,
+    index: usize,
+    buf: *mut u16,
+    cap: usize,
+) -> usize {
+    guard(0, || engine.as_ref().map_or(0, |e| write_utf16(&e.0.candidate_comment(index), buf, cap)))
+}
+
+/// 送出第 index 個候選（滑鼠點選或 UILess 介面）。成功回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_select_candidate(engine: *mut FcEngine, index: usize) -> i32 {
+    guard(0, || engine.as_mut().map_or(0, |e| e.0.select_candidate(index) as i32))
+}
+
+/// 把反白移到第 index 個候選（UILess 介面）。成功回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_highlight(engine: *mut FcEngine, index: usize) -> i32 {
+    guard(0, || engine.as_mut().map_or(0, |e| e.0.set_highlight(index) as i32))
 }
 
 #[cfg(test)]
@@ -259,13 +368,23 @@ mod tests {
         String::from_utf16(&v).unwrap()
     }
 
-    fn key(kind: u32, letter: char, modifiers: u32) -> FcKey {
-        FcKey { kind, letter: letter as u32, modifiers }
+    fn key(kind: u32, ch: char, modifiers: u32) -> FcKey {
+        FcKey { kind, ch: ch as u32, modifiers }
+    }
+
+    fn page(e: *const FcEngine) -> FcPageInfo {
+        let mut p = FcPageInfo::default();
+        unsafe { fc_engine_page_info(e, &mut p) };
+        p
     }
 
     #[test]
     fn full_flow_through_c_abi() {
-        let bytes = write(&[(TableId::Cangjie3, vec![se("hqi", "我", 9), se("a", "日", 9)])]).unwrap();
+        let bytes = write(&[(
+            TableId::Cangjie3,
+            vec![se("hqi", "我", 9), se("a", "日", 9), se("su", "已", 9), se("su", "己", 5)],
+        )])
+        .unwrap();
         unsafe {
             assert_eq!(fc_abi_version(), FC_ABI_VERSION);
             let d = fc_dict_open(bytes.as_ptr(), bytes.len());
@@ -275,15 +394,20 @@ mod tests {
             // 引擎持有自己的參考，先釋放詞庫也沒關係。
             fc_dict_release(d);
 
-            for c in ['H', 'q', 'i'] {
-                let k = key(FC_KEY_LETTER, c, 0);
+            assert_eq!(fc_engine_get_mode(e), FC_MODE_CHINESE);
+            for c in ['h', 'q', 'i'] {
+                let k = key(FC_KEY_CHAR, c, 0);
                 assert_eq!(fc_engine_test_key(e, &k), 1);
                 assert_eq!(fc_engine_process_key(e, &k), 1);
             }
             assert_eq!(fc_engine_is_composing(e), 1);
             assert_eq!(read(|b, c| fc_engine_preedit(e, b, c)), "竹手戈");
-            assert_eq!(fc_engine_candidate_count(e), 1);
+            assert_eq!(
+                page(e),
+                FcPageInfo { total: 1, page_start: 0, page_len: 1, highlight: 0, page_size: 9 }
+            );
             assert_eq!(read(|b, c| fc_engine_candidate(e, 0, b, c)), "我");
+            assert_eq!(read(|b, c| fc_engine_candidate_comment(e, 0, b, c)), "竹手戈");
             assert_eq!(fc_engine_candidate(e, 5, std::ptr::null_mut(), 0), 0);
 
             assert_eq!(fc_engine_process_key(e, &key(FC_KEY_SPACE, '\0', 0)), 1);
@@ -291,13 +415,32 @@ mod tests {
             fc_engine_clear_commit(e);
             assert_eq!(fc_engine_commit(e, std::ptr::null_mut(), 0), 0);
             assert_eq!(fc_engine_is_composing(e), 0);
+            assert_eq!(page(e).total, 0);
+
+            // 選字、反白。
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 's', 0));
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'u', 0));
+            fc_engine_process_key(e, &key(FC_KEY_DOWN, '\0', 0));
+            assert_eq!(page(e).highlight, 1);
+            assert_eq!(fc_engine_set_highlight(e, 0), 1);
+            assert_eq!(fc_engine_set_highlight(e, 7), 0);
+            assert_eq!(fc_engine_select_candidate(e, 1), 1);
+            assert_eq!(read(|b, c| fc_engine_commit(e, b, c)), "己");
+            fc_engine_clear_commit(e);
 
             // Ctrl 組合鍵放行。
-            assert_eq!(fc_engine_process_key(e, &key(FC_KEY_LETTER, 'c', FC_MOD_CTRL)), 0);
+            assert_eq!(fc_engine_process_key(e, &key(FC_KEY_CHAR, 'c', FC_MOD_CTRL)), 0);
+            // Shift+空白切換全形。
+            assert_eq!(fc_engine_process_key(e, &key(FC_KEY_SPACE, '\0', FC_MOD_SHIFT)), 1);
+            assert_eq!(fc_engine_get_mode(e), FC_MODE_CHINESE | FC_MODE_FULLWIDTH);
+            fc_engine_set_mode(e, 0);
+            assert_eq!(fc_engine_get_mode(e), 0);
+            assert_eq!(fc_engine_test_key(e, &key(FC_KEY_CHAR, 'a', 0)), 0);
+            fc_engine_set_mode(e, FC_MODE_CHINESE);
 
             // 緩衝區太小時只寫 cap 個單位，回傳完整長度。
-            fc_engine_process_key(e, &key(FC_KEY_LETTER, 'a', 0));
-            fc_engine_process_key(e, &key(FC_KEY_LETTER, 'b', 0));
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'a', 0));
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'b', 0));
             let mut one = [0u16; 1];
             assert_eq!(fc_engine_preedit(e, one.as_mut_ptr(), 1), 2);
             assert_eq!(one[0], '日' as u16);
@@ -321,15 +464,22 @@ mod tests {
             fc_engine_free(std::ptr::null_mut());
             fc_engine_reset(std::ptr::null_mut());
             fc_engine_clear_commit(std::ptr::null_mut());
-            let k = key(FC_KEY_LETTER, 'a', 0);
+            fc_engine_set_mode(std::ptr::null_mut(), 3);
+            fc_engine_page_info(std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(page(std::ptr::null()).total, 0);
+            let k = key(FC_KEY_CHAR, 'a', 0);
             assert_eq!(fc_engine_test_key(std::ptr::null(), &k), 0);
             assert_eq!(fc_engine_process_key(std::ptr::null_mut(), &k), 0);
             assert_eq!(fc_engine_preedit(std::ptr::null(), std::ptr::null_mut(), 0), 0);
-            assert_eq!(fc_engine_candidate_count(std::ptr::null()), 0);
+            assert_eq!(fc_engine_candidate_comment(std::ptr::null(), 0, std::ptr::null_mut(), 0), 0);
+            assert_eq!(fc_engine_select_candidate(std::ptr::null_mut(), 0), 0);
+            assert_eq!(fc_engine_get_mode(std::ptr::null()), 0);
             assert_eq!(fc_engine_set_table(std::ptr::null_mut(), 1), 0);
-            // 非字母的 letter 值當作 Other。
-            assert!(matches!(to_key_input(&key(FC_KEY_LETTER, '1', 0)).key, Key::Other));
-            assert!(matches!(to_key_input(&FcKey { kind: FC_KEY_LETTER, letter: 0x1_0000, modifiers: 0 }).key, Key::Other));
+            // 非可列印 ASCII 的字元當作 Other。
+            assert!(matches!(to_key_input(&key(FC_KEY_CHAR, ' ', 0)).key, Key::Other));
+            assert!(matches!(to_key_input(&key(FC_KEY_CHAR, '我', 0)).key, Key::Other));
+            assert!(matches!(to_key_input(&FcKey { kind: FC_KEY_CHAR, ch: 0xD800, modifiers: 0 }).key, Key::Other));
+            assert!(matches!(to_key_input(&key(99, 'a', 0)).key, Key::Other));
         }
     }
 }

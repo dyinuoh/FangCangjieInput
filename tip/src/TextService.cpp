@@ -6,6 +6,7 @@
 #include "DisplayAttribute.h"
 #include "EditSession.h"
 #include "Globals.h"
+#include "LangBarButton.h"
 #include "Log.h"
 #include "Probe.h"
 
@@ -21,6 +22,24 @@ namespace fc {
         Log(L"例外已攔截：" __FUNCTIONW__);              \
         return ret;                                     \
     }
+
+namespace {
+
+DWORD ModeToConversion(uint32_t mode) {
+    return ((mode & FC_MODE_CHINESE) ? TF_CONVERSIONMODE_NATIVE : 0) |
+           ((mode & FC_MODE_FULLWIDTH) ? TF_CONVERSIONMODE_FULLSHAPE : 0);
+}
+
+uint32_t ConversionToMode(DWORD conv) {
+    return ((conv & TF_CONVERSIONMODE_NATIVE) ? FC_MODE_CHINESE : 0) |
+           ((conv & TF_CONVERSIONMODE_FULLSHAPE) ? FC_MODE_FULLWIDTH : 0);
+}
+
+bool CtrlOrAltDown() {
+    return (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000);
+}
+
+}  // namespace
 
 HRESULT TextService::CreateInstance(IUnknown* outer, REFIID riid, void** ppv) {
     if (!ppv) return E_INVALIDARG;
@@ -52,6 +71,8 @@ STDMETHODIMP TextService::QueryInterface(REFIID riid, void** ppv) {
         *ppv = static_cast<ITfCompositionSink*>(this);
     } else if (riid == IID_ITfDisplayAttributeProvider) {
         *ppv = static_cast<ITfDisplayAttributeProvider*>(this);
+    } else if (riid == IID_ITfCompartmentEventSink) {
+        *ppv = static_cast<ITfCompartmentEventSink*>(this);
     } else {
         return E_NOINTERFACE;
     }
@@ -110,6 +131,21 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     engine_ = CoreEngine::Create();
     if (!engine_) Log(L"引擎未載入，輸入法將放行所有按鍵");
 
+    candidateUi_ = new (std::nothrow) CandidateListUI(this, threadMgr_.Get());
+
+    langBar_ = new (std::nothrow) LangBarButton(
+        [this]() -> uint32_t { return engine_ ? engine_->Mode() : 0; },
+        [this]() { ToggleChinese(compositionContext_.Get()); });
+    ComPtr<ITfLangBarItemMgr> langBarMgr;
+    if (langBar_ && SUCCEEDED(threadMgr_.As(&langBarMgr)))
+        langBarAdded_ = SUCCEEDED(langBarMgr->AddItem(langBar_));
+
+    // 輸入法開啟，並把目前的中英／全半形寫進 compartment，讓系統與應用程式知道。
+    SetCompartmentDword(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TRUE);
+    SyncModeToSystem();
+    AdviseCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &openCloseCookie_);
+    AdviseCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &conversionCookie_);
+
     ProbeJournalWrite();
     return S_OK;
     FC_COM_GUARD_END(E_FAIL)
@@ -121,7 +157,24 @@ STDMETHODIMP TextService::Deactivate() {
     composition_.Reset();
     compositionContext_.Reset();
 
+    if (candidateUi_) {
+        candidateUi_->Detach();
+        candidateUi_->Release();
+        candidateUi_ = nullptr;
+    }
+    if (langBar_) {
+        ComPtr<ITfLangBarItemMgr> langBarMgr;
+        if (langBarAdded_ && threadMgr_ && SUCCEEDED(threadMgr_.As(&langBarMgr)))
+            langBarMgr->RemoveItem(langBar_);
+        langBarAdded_ = false;
+        langBar_->Detach();
+        langBar_->Release();
+        langBar_ = nullptr;
+    }
+
     if (threadMgr_) {
+        UnadviseCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &openCloseCookie_);
+        UnadviseCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &conversionCookie_);
         if (keySinkAdvised_) {
             ComPtr<ITfKeystrokeMgr> keystrokeMgr;
             if (SUCCEEDED(threadMgr_.As(&keystrokeMgr))) keystrokeMgr->UnadviseKeyEventSink(clientId_);
@@ -136,6 +189,7 @@ STDMETHODIMP TextService::Deactivate() {
     engine_.reset();
     threadMgr_.Reset();
     clientId_ = TF_CLIENTID_NULL;
+    shiftAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -150,6 +204,8 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
     // 焦點換到別的文件：放棄打到一半的碼。
     if (composition_) CancelComposition(/*allowAsync=*/true);
     if (engine_) engine_->Reset();
+    if (candidateUi_) candidateUi_->End();
+    shiftAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -161,12 +217,25 @@ STDMETHODIMP TextService::OnPopContext(ITfContext*) { return S_OK; }
 
 STDMETHODIMP TextService::OnSetFocus(BOOL) { return S_OK; }
 
+bool TextService::KeyboardOpen() const {
+    DWORD open = TRUE;
+    // 讀不到（尚未設定）視為開啟。
+    if (GetCompartmentDword(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &open) != S_OK) return true;
+    return open != 0;
+}
+
 STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
     FC_COM_GUARD_BEGIN
+    if (wParam == VK_SHIFT) {
+        shiftAlone_ = !CtrlOrAltDown();
+        return S_OK;
+    }
+    shiftAlone_ = false;
     FcKey key;
-    if (engine_ && TranslateVirtualKey(wParam, &key)) *pfEaten = engine_->TestKey(key) ? TRUE : FALSE;
+    if (engine_ && KeyboardOpen() && TranslateVirtualKey(wParam, &key))
+        *pfEaten = engine_->TestKey(key) ? TRUE : FALSE;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -175,27 +244,43 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
     FC_COM_GUARD_BEGIN
+    if (wParam == VK_SHIFT) {
+        shiftAlone_ = !CtrlOrAltDown();
+        return S_OK;
+    }
+    shiftAlone_ = false;
     FcKey key;
-    if (!engine_ || !pic || !TranslateVirtualKey(wParam, &key)) return S_OK;
+    if (!engine_ || !pic || !KeyboardOpen() || !TranslateVirtualKey(wParam, &key)) return S_OK;
+    const uint32_t modeBefore = ModeToConversion(engine_->Mode());
     if (!engine_->ProcessKey(key)) return S_OK;
     *pfEaten = TRUE;
 
-    std::wstring commit = engine_->TakeCommit();
-    std::wstring preedit = engine_->Preedit();
-    HRESULT hr = UpdateDocument(pic, commit, preedit);
+    HRESULT hr = UpdateDocument(pic);
     if (FAILED(hr)) LogF(L"更新組字區失敗 0x%08lX", static_cast<unsigned long>(hr));
+    // Shift+空白切換了全半形。
+    if (ModeToConversion(engine_->Mode()) != modeBefore) SyncModeToSystem();
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
 
-STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
-    if (pfEaten) *pfEaten = FALSE;
+STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    if (!pfEaten) return E_INVALIDARG;
+    // 單按 Shift 放開時要吃掉這個 key up，TSF 才會呼叫 OnKeyUp。
+    *pfEaten = (wParam == VK_SHIFT && shiftAlone_ && engine_ && KeyboardOpen()) ? TRUE : FALSE;
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* pfEaten) {
-    if (pfEaten) *pfEaten = FALSE;
+STDMETHODIMP TextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* pfEaten) {
+    if (!pfEaten) return E_INVALIDARG;
+    *pfEaten = FALSE;
+    FC_COM_GUARD_BEGIN
+    if (wParam == VK_SHIFT && shiftAlone_ && engine_ && KeyboardOpen()) {
+        shiftAlone_ = false;
+        ToggleChinese(pic);
+        *pfEaten = TRUE;
+    }
     return S_OK;
+    FC_COM_GUARD_END(S_OK)
 }
 
 STDMETHODIMP TextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten) {
@@ -215,6 +300,7 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfCompo
         compositionContext_.Reset();
     }
     if (engine_) engine_->Reset();
+    if (candidateUi_) candidateUi_->End();
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -235,12 +321,139 @@ STDMETHODIMP TextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttrib
     return *ppInfo ? S_OK : E_OUTOFMEMORY;
 }
 
+// ---- ITfCompartmentEventSink ----
+
+STDMETHODIMP TextService::OnChange(REFGUID rguid) {
+    FC_COM_GUARD_BEGIN
+    if (syncingMode_ || !engine_) return S_OK;
+    if (rguid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
+        // 應用程式或系統關閉了輸入法：放棄組字。
+        if (!KeyboardOpen()) {
+            if (composition_) CancelComposition(/*allowAsync=*/true);
+            engine_->Reset();
+            if (candidateUi_) candidateUi_->End();
+        }
+    } else if (rguid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
+        DWORD conv = 0;
+        if (GetCompartmentDword(rguid, &conv) == S_OK) {
+            const uint32_t mode = ConversionToMode(conv);
+            if (mode != engine_->Mode()) {
+                engine_->SetMode(mode);
+                if (compositionContext_) UpdateDocument(compositionContext_.Get());
+                if (langBar_) langBar_->Refresh();
+            }
+        }
+    }
+    return S_OK;
+    FC_COM_GUARD_END(S_OK)
+}
+
+// ---- CandidateListOwner ----
+
+void TextService::OnCandidateSelected(UINT index) {
+    if (engine_ && engine_->SelectCandidate(index) && compositionContext_)
+        UpdateDocument(compositionContext_.Get());
+}
+
+void TextService::OnCandidateHighlighted(UINT index) {
+    if (engine_ && engine_->SetHighlight(index) && compositionContext_)
+        UpdateDocument(compositionContext_.Get());
+}
+
+void TextService::OnCandidateAborted() {
+    if (composition_) CancelComposition(/*allowAsync=*/true);
+    if (engine_) engine_->Reset();
+    if (candidateUi_) candidateUi_->End();
+}
+
+// ---- 模式 ----
+
+void TextService::ToggleChinese(ITfContext* ctx) {
+    if (!engine_) return;
+    engine_->SetMode(engine_->Mode() ^ FC_MODE_CHINESE);
+    // 切到英文時，打到一半的碼會當英文送出。
+    ITfContext* target = ctx ? ctx : compositionContext_.Get();
+    if (target) UpdateDocument(target);
+    SyncModeToSystem();
+}
+
+void TextService::SyncModeToSystem() {
+    if (engine_) {
+        syncingMode_ = true;
+        SetCompartmentDword(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, ModeToConversion(engine_->Mode()));
+        syncingMode_ = false;
+    }
+    if (langBar_) langBar_->Refresh();
+}
+
+HRESULT TextService::GetCompartmentDword(REFGUID guid, DWORD* value) const {
+    *value = 0;
+    if (!threadMgr_) return E_UNEXPECTED;
+    ComPtr<ITfCompartmentMgr> mgr;
+    ComPtr<ITfCompartment> comp;
+    HRESULT hr = threadMgr_.As(&mgr);
+    if (SUCCEEDED(hr)) hr = mgr->GetCompartment(guid, &comp);
+    if (FAILED(hr)) return hr;
+    VARIANT v;
+    VariantInit(&v);
+    hr = comp->GetValue(&v);
+    if (hr == S_OK && v.vt == VT_I4) {
+        *value = static_cast<DWORD>(v.lVal);
+        return S_OK;
+    }
+    VariantClear(&v);
+    return S_FALSE;
+}
+
+HRESULT TextService::SetCompartmentDword(REFGUID guid, DWORD value) {
+    if (!threadMgr_) return E_UNEXPECTED;
+    ComPtr<ITfCompartmentMgr> mgr;
+    ComPtr<ITfCompartment> comp;
+    HRESULT hr = threadMgr_.As(&mgr);
+    if (SUCCEEDED(hr)) hr = mgr->GetCompartment(guid, &comp);
+    if (FAILED(hr)) return hr;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = static_cast<LONG>(value);
+    return comp->SetValue(clientId_, &v);
+}
+
+HRESULT TextService::AdviseCompartment(REFGUID guid, DWORD* cookie) {
+    *cookie = TF_INVALID_COOKIE;
+    ComPtr<ITfCompartmentMgr> mgr;
+    ComPtr<ITfCompartment> comp;
+    ComPtr<ITfSource> source;
+    HRESULT hr = threadMgr_.As(&mgr);
+    if (SUCCEEDED(hr)) hr = mgr->GetCompartment(guid, &comp);
+    if (SUCCEEDED(hr)) hr = comp.As(&source);
+    if (SUCCEEDED(hr))
+        hr = source->AdviseSink(IID_ITfCompartmentEventSink, static_cast<ITfCompartmentEventSink*>(this), cookie);
+    if (FAILED(hr)) *cookie = TF_INVALID_COOKIE;
+    return hr;
+}
+
+void TextService::UnadviseCompartment(REFGUID guid, DWORD* cookie) {
+    if (*cookie == TF_INVALID_COOKIE) return;
+    ComPtr<ITfCompartmentMgr> mgr;
+    ComPtr<ITfCompartment> comp;
+    ComPtr<ITfSource> source;
+    if (SUCCEEDED(threadMgr_.As(&mgr)) && SUCCEEDED(mgr->GetCompartment(guid, &comp)) &&
+        SUCCEEDED(comp.As(&source)))
+        source->UnadviseSink(*cookie);
+    *cookie = TF_INVALID_COOKIE;
+}
+
 // ---- 組字區 ----
 
-HRESULT TextService::UpdateDocument(ITfContext* ctx, const std::wstring& commit,
-                                    const std::wstring& preedit) {
+HRESULT TextService::UpdateDocument(ITfContext* ctx) {
+    if (!engine_ || !ctx) return E_UNEXPECTED;
+    // 在要求 edit session 的這一刻取快照；非同步 session 晚點執行也用這份內容。
+    const std::wstring commit = engine_->TakeCommit();
+    const std::wstring preedit = engine_->Preedit();
+    const CandidateSnapshot snap = engine_->Candidates();
     ComPtr<ITfContext> context(ctx);
-    return EditSession::Run(ctx, clientId_, Self(), [this, context, commit, preedit](TfEditCookie ec) {
+    return EditSession::Run(ctx, clientId_, Self(), [this, context, commit, preedit, snap](TfEditCookie ec) {
         // 非同步 session 執行時，組字可能已在別的文件裡；那就不動它。
         if (composition_ && compositionContext_.Get() != context.Get()) return S_OK;
 
@@ -256,18 +469,59 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, const std::wstring& commit,
                 HRESULT hr = StartComposition(ec, context.Get());
                 if (FAILED(hr) || !composition_) return FAILED(hr) ? hr : E_FAIL;
             }
-            return SetCompositionText(ec, preedit, /*inputAttribute=*/true);
+            HRESULT hr = SetCompositionText(ec, preedit, /*inputAttribute=*/true);
+            UpdateCandidateUI(ec, context.Get(), snap);
+            return hr;
         }
         if (composition_) {
             // 組字清空（Esc 或退格到底）。
             SetCompositionText(ec, L"", false);
             EndComposition(ec);
         }
+        if (candidateUi_) candidateUi_->End();
         return S_OK;
     });
 }
 
+void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap) {
+    if (!candidateUi_) return;
+    if (snap.empty() || !composition_) {
+        candidateUi_->End();
+        return;
+    }
+    RECT rc{};
+    bool haveRect = false;
+    HWND wnd = nullptr;
+    ComPtr<ITfContextView> view;
+    if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
+        ComPtr<ITfRange> range;
+        BOOL clipped = FALSE;
+        if (SUCCEEDED(composition_->GetRange(&range)) && range &&
+            SUCCEEDED(view->GetTextExt(ec, range.Get(), &rc, &clipped)) &&
+            (rc.left | rc.top | rc.right | rc.bottom) != 0)
+            haveRect = true;
+        view->GetWnd(&wnd);
+    }
+    if (!wnd) wnd = GetFocus();
+    if (!haveRect) {
+        // 應用程式還沒排版好（TS_E_NOLAYOUT）時，退而求其次用系統游標位置。
+        GUITHREADINFO gti{sizeof(gti)};
+        if (GetGUIThreadInfo(0, &gti) && gti.hwndCaret) {
+            rc = gti.rcCaret;
+            MapWindowPoints(gti.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rc), 2);
+            haveRect = true;
+        } else if (!candidateUi_->IsShownByUs()) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            rc = RECT{pt.x, pt.y, pt.x, pt.y + 16};
+            haveRect = true;
+        }
+    }
+    candidateUi_->Update(snap, ctx, haveRect ? &rc : nullptr, wnd);
+}
+
 void TextService::CancelComposition(bool allowAsync) {
+    if (candidateUi_) candidateUi_->End();
     ComPtr<ITfContext> context = compositionContext_;
     if (!context) return;
     EditSession::Run(

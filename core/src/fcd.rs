@@ -142,6 +142,41 @@ pub struct Candidate<'a> {
     pub freq: u32,
 }
 
+/// 萬用字元查詢的一筆結果，附上實際的碼。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Match<'a> {
+    pub text: &'a str,
+    pub code: String,
+    pub freq: u32,
+}
+
+/// `?` 恰好一碼、`*` 零或多碼。
+fn wildcard_match(p: &[u8], s: &[u8]) -> bool {
+    // 經典的貪婪回溯法，O(len(p)·len(s))，碼最長 6，成本可忽略。
+    let (mut pi, mut si) = (0, 0);
+    let (mut star, mut mark) = (None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn code_key(code: &str) -> Option<[u8; MAX_CODE_LEN]> {
     let b = code.as_bytes();
     if b.is_empty() || b.len() > MAX_CODE_LEN || !b.iter().all(|c| c.is_ascii_lowercase()) {
@@ -248,6 +283,59 @@ impl Dict {
         let s = t.strings_start + e.text_start as usize;
         // 已在 from_bytes 驗證過範圍與 UTF-8。
         std::str::from_utf8(&self.data[s..s + e.text_len as usize]).unwrap_or("")
+    }
+
+    /// 萬用字元查詢：`?` 代表恰好一碼，`*` 代表零或多碼；其餘須為 a–z。
+    /// 依頻率由高到低、再依碼長與碼排序；同一個字只留最常用的那個碼。最多回傳 `limit` 筆。
+    /// 樣式不含任何字母時回傳空清單（避免列出整個碼表）。
+    pub fn search(&self, table: TableId, pattern: &str, limit: usize) -> Vec<Match<'_>> {
+        let p = pattern.as_bytes();
+        if p.is_empty()
+            || p.len() > MAX_CODE_LEN
+            || !p.iter().all(|&c| c.is_ascii_lowercase() || c == b'*' || c == b'?')
+            || !p.iter().any(|c| c.is_ascii_lowercase())
+        {
+            return Vec::new();
+        }
+        let Some(t) = self.tables.iter().find(|t| t.id == table) else { return Vec::new() };
+
+        // 開頭的固定字母可以先用二分搜尋縮小範圍。
+        let lit_len = p.iter().position(|&c| c == b'*' || c == b'?').unwrap_or(p.len());
+        let (lo, hi) = if lit_len == 0 {
+            (0, t.entries.len())
+        } else {
+            let prefix = &p[..lit_len];
+            let lo = t.entries.partition_point(|e| &e.code[..] < prefix);
+            let hi = lo + t.entries[lo..].partition_point(|e| e.code.starts_with(prefix));
+            (lo, hi)
+        };
+
+        let mut found: Vec<(&Entry, usize)> = Vec::new();
+        for e in &t.entries[lo..hi] {
+            let len = e.code.iter().position(|&c| c == 0).unwrap_or(MAX_CODE_LEN);
+            if wildcard_match(p, &e.code[..len]) {
+                found.push((e, len));
+            }
+        }
+        found.sort_by(|(a, al), (b, bl)| b.freq.cmp(&a.freq).then(al.cmp(bl)).then(a.code.cmp(&b.code)));
+
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (e, len) in found {
+            let text = self.text(t, e);
+            if !seen.insert(text) {
+                continue;
+            }
+            out.push(Match {
+                text,
+                code: String::from_utf8_lossy(&e.code[..len]).into_owned(),
+                freq: e.freq,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     }
 
     /// 查完整碼對應的字，依頻率由高到低（同頻依檔案順序，即碼位）。
@@ -385,6 +473,35 @@ pub(crate) mod tests {
         assert!(d.lookup(TableId::Cangjie3, "ABC").is_empty());
         assert!(d.lookup(TableId::Cangjie3, "abcdefg").is_empty());
         assert_eq!(d.lookup(TableId::Cangjie5, "l").len(), 1);
+    }
+
+    #[test]
+    fn wildcard_matching() {
+        assert!(wildcard_match(b"h?i", b"hqi"));
+        assert!(!wildcard_match(b"h?i", b"hi"));
+        assert!(wildcard_match(b"h*", b"h"));
+        assert!(wildcard_match(b"h*", b"hqi"));
+        assert!(wildcard_match(b"*i", b"hqi"));
+        assert!(wildcard_match(b"*q*", b"hqi"));
+        assert!(!wildcard_match(b"*x*", b"hqi"));
+        assert!(wildcard_match(b"m*u", b"mbwu"));
+        assert!(!wildcard_match(b"m*w", b"mbwu"));
+    }
+
+    #[test]
+    fn search_with_wildcards() {
+        let d = sample_dict();
+        let r: Vec<_> = d.search(TableId::Cangjie3, "s?", 10).iter().map(|m| m.text).collect();
+        assert_eq!(r, ["已", "己", "巳"]);
+        let r = d.search(TableId::Cangjie3, "*n", 10);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].text, r[0].code.as_str()), ("們", "oan"));
+        let r: Vec<_> = d.search(TableId::Cangjie3, "o*", 10).iter().map(|m| m.text).collect();
+        assert_eq!(r, ["們", "什", "午"]);
+        assert_eq!(d.search(TableId::Cangjie3, "o*", 2).len(), 2);
+        assert!(d.search(TableId::Cangjie3, "**", 10).is_empty());
+        assert!(d.search(TableId::Cangjie3, "a1", 10).is_empty());
+        assert!(d.search(TableId::Cangjie3, "*z", 10).is_empty());
     }
 
     #[test]

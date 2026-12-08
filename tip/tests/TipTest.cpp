@@ -9,10 +9,13 @@
 #include <windows.h>
 #include <msctf.h>
 #include <textstor.h>
+#include <UIAutomation.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -288,7 +291,125 @@ void TestComObject(DllGetClassObjectFn getClassObject, DllCanUnloadNowFn canUnlo
     Check(canUnload() == S_OK, "全部釋放後 DllCanUnloadNow 回傳 S_OK");
 }
 
+// 收 UI element 事件；showUi 決定是否讓輸入法自己畫候選視窗（FALSE 即 UILess）。
+class UIElementSink final : public ITfUIElementSink {
+public:
+    BOOL showUi = TRUE;
+    DWORD lastId = TF_INVALID_UIELEMENTID;
+    int begins = 0, updates = 0, ends = 0;
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_ITfUIElementSink) {
+            *ppv = static_cast<ITfUIElementSink*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHODIMP BeginUIElement(DWORD id, BOOL* pbShow) override {
+        lastId = id;
+        ++begins;
+        if (pbShow) *pbShow = showUi;
+        return S_OK;
+    }
+    STDMETHODIMP UpdateUIElement(DWORD) override {
+        ++updates;
+        return S_OK;
+    }
+    STDMETHODIMP EndUIElement(DWORD) override {
+        ++ends;
+        return S_OK;
+    }
+
+private:
+    ULONG ref_ = 1;
+};
+
+// 設定本執行緒的鍵盤狀態（GetKeyState 讀的就是它），模擬按住 Shift、關掉 CapsLock。
+void SetShift(bool down) {
+    BYTE ks[256];
+    GetKeyboardState(ks);
+    ks[VK_SHIFT] = ks[VK_LSHIFT] = down ? 0x80 : 0;
+    ks[VK_RSHIFT] = 0;
+    ks[VK_CAPITAL] = 0;
+    ks[VK_CONTROL] = ks[VK_LCONTROL] = ks[VK_RCONTROL] = 0;
+    ks[VK_MENU] = ks[VK_LMENU] = ks[VK_RMENU] = 0;
+    SetKeyboardState(ks);
+}
+
+HWND FindCandidateWindow() {
+    HWND h = nullptr;
+    while ((h = FindWindowExW(nullptr, h, L"FangCangCandidateWindow", nullptr)) != nullptr) {
+        if (GetWindowThreadProcessId(h, nullptr) == GetCurrentThreadId()) return h;
+    }
+    return nullptr;
+}
+
+// 用 UI Automation 讀候選視窗的 AutomationId 與 Name。UIA 用戶端不能跑在視窗的執行緒上，
+// 所以開一條執行緒去讀，本執行緒同時處理訊息（WM_GETOBJECT）。
+bool ReadUia(HWND hwnd, std::wstring* automationId, std::wstring* name) {
+    struct Ctx {
+        HWND hwnd;
+        std::wstring id, name;
+        bool ok = false;
+    } ctx{hwnd};
+    HANDLE th = CreateThread(
+        nullptr, 0,
+        [](void* p) -> DWORD {
+            auto* c = static_cast<Ctx*>(p);
+            if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 1;
+            {
+                ComPtr<IUIAutomation> uia;
+                ComPtr<IUIAutomationElement> el;
+                if (SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                               IID_PPV_ARGS(&uia))) &&
+                    SUCCEEDED(uia->ElementFromHandle(c->hwnd, &el)) && el) {
+                    BSTR b = nullptr;
+                    if (SUCCEEDED(el->get_CurrentAutomationId(&b)) && b) {
+                        c->id = b;
+                        SysFreeString(b);
+                    }
+                    b = nullptr;
+                    if (SUCCEEDED(el->get_CurrentName(&b)) && b) {
+                        c->name = b;
+                        SysFreeString(b);
+                    }
+                    c->ok = true;
+                }
+            }
+            CoUninitialize();
+            return 0;
+        },
+        &ctx, 0, nullptr);
+    if (!th) return false;
+    const ULONGLONG deadline = GetTickCount64() + 10000;
+    while (GetTickCount64() < deadline) {
+        DWORD r = MsgWaitForMultipleObjects(1, &th, FALSE, 100, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0) break;
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    const bool done = WaitForSingleObject(th, 0) == WAIT_OBJECT_0;
+    CloseHandle(th);
+    if (!done) return false;
+    *automationId = ctx.id;
+    *name = ctx.name;
+    return ctx.ok;
+}
+
 void TestTyping(DllGetClassObjectFn getClassObject) {
+    SetShift(false);
     ComPtr<ITfThreadMgr> threadMgr;
     if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(&threadMgr)))) {
@@ -297,6 +418,16 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     }
     TfClientId appClientId = TF_CLIENTID_NULL;
     Check(SUCCEEDED(threadMgr->Activate(&appClientId)), "啟用 TSF");
+
+    // 應用程式端的 UI element sink（模擬支援 UILess 的應用程式，例如全螢幕遊戲）。
+    UIElementSink* uiSink = new UIElementSink();
+    DWORD uiSinkCookie = TF_INVALID_COOKIE;
+    {
+        ComPtr<ITfSource> src;
+        if (SUCCEEDED(threadMgr.As(&src)))
+            src->AdviseSink(IID_ITfUIElementSink, static_cast<ITfUIElementSink*>(uiSink), &uiSinkCookie);
+    }
+    Check(uiSinkCookie != TF_INVALID_COOKIE, "註冊 ITfUIElementSink");
 
     // 建立文件。
     TextStore* store = new TextStore();
@@ -328,6 +459,34 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     if (!tip) return;
     Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "ActivateEx");
 
+    ComPtr<ITfCompartmentMgr> compMgr;
+    threadMgr.As(&compMgr);
+    auto compartment = [&](REFGUID g) {
+        ComPtr<ITfCompartment> c;
+        if (compMgr) compMgr->GetCompartment(g, &c);
+        return c;
+    };
+    auto readCompartment = [&](REFGUID g) -> LONG {
+        VARIANT v;
+        VariantInit(&v);
+        ComPtr<ITfCompartment> c = compartment(g);
+        if (!c || c->GetValue(&v) != S_OK || v.vt != VT_I4) return -1;
+        return v.lVal;
+    };
+    // 應用程式（不是輸入法）改 compartment。
+    auto writeCompartment = [&](REFGUID g, LONG value) {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_I4;
+        v.lVal = value;
+        ComPtr<ITfCompartment> c = compartment(g);
+        return c && SUCCEEDED(c->SetValue(appClientId, &v));
+    };
+    const LONG kNative = TF_CONVERSIONMODE_NATIVE, kFull = TF_CONVERSIONMODE_FULLSHAPE;
+    Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) == 1, "啟用後 OPENCLOSE = 1");
+    Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == kNative,
+          "啟用後 conversion compartment = 中文、半形");
+
     ComPtr<ITfKeyEventSink> keys;
     tip.As(&keys);
     // 回傳 TRUE／FALSE；OnTestKeyDown 與 OnKeyDown 結果不一致時回傳 -1。
@@ -337,6 +496,24 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         keys->OnKeyDown(context.Get(), vk, 0, &eaten);
         return testEaten == eaten ? eaten : -1;
     };
+    auto shifted = [&](WPARAM vk) {
+        SetShift(true);
+        int r = press(vk);
+        SetShift(false);
+        return r;
+    };
+    // 單按 Shift：按下、放開，中間沒有別的鍵。回傳 key up 是否被吃掉。
+    auto tapShift = [&]() {
+        SetShift(true);
+        BOOL a = FALSE, b = FALSE;
+        keys->OnTestKeyDown(context.Get(), VK_SHIFT, 0, &a);
+        keys->OnKeyDown(context.Get(), VK_SHIFT, 0, &b);
+        SetShift(false);
+        BOOL testUp = FALSE, up = FALSE;
+        keys->OnTestKeyUp(context.Get(), VK_SHIFT, 0, &testUp);
+        if (testUp) keys->OnKeyUp(context.Get(), VK_SHIFT, 0, &up);
+        return a == FALSE && b == FALSE && testUp && up;
+    };
     auto composing = [&]() {
         ComPtr<ITfContextComposition> cc;
         ComPtr<IEnumITfCompositionView> e;
@@ -345,62 +522,238 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         return SUCCEEDED(context.As(&cc)) && SUCCEEDED(cc->EnumCompositions(&e)) &&
                e->Next(1, &v, &f) == S_OK && f == 1;
     };
+    ComPtr<ITfUIElementMgr> uiMgr;
+    threadMgr.As(&uiMgr);
+    // 目前的候選清單（經 TSF 的 UI element 取得，與應用程式在 UILess 模式看到的一樣）。
+    auto candidateList = [&]() {
+        ComPtr<ITfUIElement> el;
+        ComPtr<ITfCandidateListUIElementBehavior> list;
+        if (uiMgr && uiSink->lastId != TF_INVALID_UIELEMENTID &&
+            SUCCEEDED(uiMgr->GetUIElement(uiSink->lastId, &el)) && el)
+            el.As(&list);
+        return list;
+    };
+    auto candidates = [&]() {
+        std::vector<std::wstring> out;
+        ComPtr<ITfCandidateListUIElementBehavior> list = candidateList();
+        UINT n = 0;
+        if (list && SUCCEEDED(list->GetCount(&n))) {
+            for (UINT i = 0; i < n; ++i) {
+                BSTR b = nullptr;
+                list->GetString(i, &b);
+                out.emplace_back(b ? b : L"");
+                SysFreeString(b);
+            }
+        }
+        return out;
+    };
+    auto windowVisible = [&]() {
+        HWND h = FindCandidateWindow();
+        return h && IsWindowVisible(h);
+    };
+    std::wstring expect;
 
+    // ---- 組字與候選視窗 ----
     // 「我」= hqi（竹手戈）。
     Check(press('H') == TRUE && press('Q') == TRUE && press('I') == TRUE, "字母鍵被吃掉");
     std::printf("       組字區：%s\n", Utf8(store->text).c_str());
     Check(store->text == L"竹手戈" && composing(), "組字區顯示字根「竹手戈」");
     Check(store->selStart == 3 && store->selEnd == 3, "游標在組字區尾端");
+    Check(uiSink->begins == 1, "有候選時 BeginUIElement");
+    std::vector<std::wstring> c = candidates();
+    Check(!c.empty() && c[0] == L"我", "候選清單首選為「我」");
+    Check(windowVisible(), "應用程式不接手時，輸入法自己顯示候選視窗");
+    if (HWND h = FindCandidateWindow()) {
+        std::wstring id, name;
+        bool ok = ReadUia(h, &id, &name);
+        std::printf("       UIA：AutomationId=%s，Name=%s\n", Utf8(id).c_str(), Utf8(name).c_str());
+        Check(ok && id == L"IME_Candidate_Window", "UIA AutomationId = IME_Candidate_Window");
+        Check(ok && name.rfind(L"我", 0) == 0, "UIA Name 以反白的候選字開頭");
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        Check((ex & WS_EX_NOACTIVATE) && (ex & WS_EX_TOPMOST) && (ex & WS_EX_TOOLWINDOW),
+              "候選視窗不搶焦點、置頂、不在工作列");
+    }
     Check(press(VK_SPACE) == TRUE, "空白鍵被吃掉");
-    Check(store->text == L"我" && !composing(), "空白鍵送出「我」並結束組字");
+    expect += L"我";
+    Check(store->text == expect && !composing(), "空白鍵送出「我」並結束組字");
+    Check(uiSink->ends == 1 && !windowVisible(), "送字後 EndUIElement、候選視窗隱藏");
 
-    // 重碼取首選：su → 已；oj → 什。
-    press('S'); press('U'); press(VK_SPACE);
-    press('O'); press('J'); press(VK_SPACE);
-    Check(store->text == L"我已什", "重碼送出首選字（已、什）");
+    // 重碼：su → 已、己、㔾。空白送首選，數字鍵選字。
+    press('S'); press('U');
+    c = candidates();
+    Check(c.size() == 3 && c[0] == L"已" && c[1] == L"己", "su 的候選為 已、己…");
+    press(VK_SPACE);
+    press('S'); press('U');
+    Check(press('2') == TRUE, "組字中數字鍵被吃掉");
+    expect += L"已己";
+    Check(store->text == expect, "數字 2 選第二個候選「己」");
+
+    // 方向鍵移動反白後空白送出；Home／End。
+    press('S'); press('U');
+    Check(press(VK_RIGHT) == TRUE && press(VK_SPACE) == TRUE, "方向鍵移動反白");
+    press('S'); press('U'); press(VK_END); press(VK_HOME); press(VK_DOWN); press(VK_DOWN);
+    press(VK_UP); press(VK_SPACE);
+    expect += L"己己";
+    Check(store->text == expect, "右／下移到下一個、Home／End 跳到頭尾");
+    Check(press('9') == FALSE, "沒在組字時數字鍵放行");
+
+    // 頂字：組字中打標點，先送反白的字再送中文標點。
+    press('H'); press('Q'); press('I');
+    Check(press(VK_OEM_COMMA) == TRUE, "組字中標點被吃掉");
+    expect += L"我，";
+    Check(store->text == expect && !composing(), "標點頂字：送出「我」再送「，」");
+
+    // 中文模式下單打標點輸出中文標點。
+    press(VK_OEM_PERIOD);
+    shifted(VK_OEM_1);   // :
+    shifted('1');        // !
+    expect += L"。：！";
+    Check(store->text == expect, "中文標點：。：！");
+    shifted(VK_OEM_4);   // {
+    press(VK_OEM_4);     // [
+    expect += L"『「";
+    Check(store->text == expect, "引號：『「");
+
+    // 沒在組字時放行的鍵。
+    Check(press(VK_SPACE) == FALSE && press(VK_BACK) == FALSE && press(VK_RETURN) == FALSE,
+          "沒在組字時放行空白、退格、Enter");
+    Check(press(VK_LEFT) == FALSE && press(VK_HOME) == FALSE, "沒在組字時放行方向鍵");
+    Check(shifted('A') == FALSE, "Shift+字母（大寫）放行");
 
     // Backspace 與 Esc。
     press('A'); press('M'); press(VK_BACK);
-    Check(store->text == L"我已什日", "Backspace 刪一碼");
-    Check(press(VK_ESCAPE) == TRUE && store->text == L"我已什" && !composing(), "Esc 清空組字");
-
-    // 沒在組字時，空白、Enter、Backspace 放行。
-    Check(press(VK_SPACE) == FALSE && press(VK_BACK) == FALSE && press(VK_RETURN) == FALSE,
-          "沒在組字時放行空白、退格、Enter");
-    Check(press(VK_OEM_COMMA) == FALSE && press(VK_LEFT) == FALSE, "沒在組字時放行標點與方向鍵");
-
-    // 組字中其他鍵被吃掉但不改變組字。
-    press('A');
-    Check(press(VK_OEM_COMMA) == TRUE && press(VK_LEFT) == TRUE && store->text == L"我已什日",
-          "組字中吃掉標點與方向鍵");
-    press(VK_ESCAPE);
+    Check(store->text == expect + L"日", "Backspace 刪一碼");
+    Check(press(VK_ESCAPE) == TRUE && store->text == expect && !composing(), "Esc 清空組字");
 
     // Enter 把打到一半的碼當英文送出。
     press('X'); press('Y'); press(VK_RETURN);
-    Check(store->text == L"我已什xy", "Enter 送出英文字母");
+    expect += L"xy";
+    Check(store->text == expect, "Enter 送出英文字母");
 
-    // 查無此碼：空白不送出，組字保留。
-    press('Z'); press('Z'); press('Z'); press('Z'); press(VK_SPACE);
-    Check(store->text == L"我已什xy重重重重" && composing(), "查無此碼時保留組字");
+    // 查無此碼：空白不送出，組字保留，也沒有候選視窗。
+    press('Z'); press('Z'); press('Z'); press('Z');
+    Check(press(VK_SPACE) == TRUE, "查無此碼時空白被吃掉");
+    Check(store->text == expect + L"重重重重" && composing(), "查無此碼時保留組字");
+    Check(candidates().empty() && !windowVisible(), "查無此碼時不顯示候選");
     press(VK_ESCAPE);
 
     // 最多五碼。
     for (WPARAM vk : {'A', 'B', 'C', 'D', 'E', 'F'}) press(vk);
-    Check(store->text == L"我已什xy日月金木水", "組字最多五碼");
+    Check(store->text == expect + L"日月金木水", "組字最多五碼");
     press(VK_ESCAPE);
 
-    // 焦點切換時取消組字。
+    // ---- 萬用字元 ----
+    press('H');
+    Check(shifted(VK_OEM_2) == TRUE, "組字中「?」被吃掉");  // ?
+    press('I');
+    c = candidates();
+    std::printf("       h?i：%zu 個候選，首選 %s\n", c.size(), c.empty() ? "" : Utf8(c[0]).c_str());
+    Check(std::find(c.begin(), c.end(), L"我") != c.end(), "h?i 找得到「我」");
+    press(VK_ESCAPE);
+    press('H'); press('Q');
+    shifted('8');  // *
+    c = candidates();
+    Check(c.size() > 1 && std::find(c.begin(), c.end(), L"我") != c.end(), "hq* 找得到多個字（含「我」）");
+    press(VK_ESCAPE);
+
+    // ---- 符號表 ----
+    Check(press(VK_OEM_3) == TRUE && composing(), "` 開啟符號表");
+    Check(store->text == expect + L"符", "符號表的組字區顯示「符」");
+    c = candidates();
+    Check(c.size() >= 80 && c[0] == L"，", "符號表有八十個以上的符號");
+    press(VK_NEXT);  // 下一頁
+    press('1');
+    expect += c.size() > 9 ? c[9] : L"?";
+    Check(store->text == expect && !composing(), "符號表翻頁後以數字選字");
+
+    // ---- 中英切換（單按 Shift）----
+    press('A');
+    Check(tapShift(), "單按 Shift 的放開被吃掉");
+    expect += L"a";
+    Check(store->text == expect && !composing(), "切到英文時，打到一半的碼當英文送出");
+    Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == 0,
+          "英文模式 conversion compartment = 0");
+    Check(press('A') == FALSE && press(VK_OEM_COMMA) == FALSE, "英文模式放行字母與標點");
+    Check(tapShift() && readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == kNative,
+          "再按一次 Shift 回到中文");
+    // Shift 與其他鍵一起按不算切換。
+    SetShift(true);
+    BOOL tmp = FALSE;
+    keys->OnTestKeyDown(context.Get(), VK_SHIFT, 0, &tmp);
+    keys->OnKeyDown(context.Get(), VK_SHIFT, 0, &tmp);
+    press('A');
+    SetShift(false);
+    BOOL up = TRUE;
+    keys->OnTestKeyUp(context.Get(), VK_SHIFT, 0, &up);
+    Check(up == FALSE && readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == kNative,
+          "Shift+A 之後放開 Shift 不切換");
+
+    // ---- 全半形（Shift+空白）----
+    Check(shifted(VK_SPACE) == TRUE, "Shift+空白被吃掉");
+    Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == (kNative | kFull),
+          "全形時 conversion compartment 含 FULLSHAPE");
+    press('1');
+    press(VK_SPACE);
+    expect += L"１　";
+    Check(store->text == expect, "全形數字與全形空白");
+    tapShift();  // 英文全形
+    press('B');
+    expect += L"ｂ";
+    Check(store->text == expect, "英文全形輸出全形字母");
+    tapShift();
+    shifted(VK_SPACE);
+    Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == kNative, "切回半形");
+    Check(press('1') == FALSE, "半形時數字放行");
+
+    // ---- 應用程式改 compartment ----
+    Check(writeCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, 0) && press('A') == FALSE,
+          "應用程式把 conversion 設成英文後放行字母");
+    writeCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, kNative);
+    Check(press('A') == TRUE, "設回中文後攔字母");
+    Check(writeCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0) && !composing() &&
+              store->text == expect,
+          "關閉輸入法（OPENCLOSE = 0）時放棄組字");
+    Check(press('A') == FALSE, "輸入法關閉時放行所有鍵");
+    writeCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
+
+    // ---- UILess：應用程式自己畫候選，透過 behavior 介面選字 ----
+    uiSink->showUi = FALSE;
+    press('S'); press('U');
+    Check(!windowVisible(), "UILess 時輸入法不畫候選視窗");
+    ComPtr<ITfCandidateListUIElementBehavior> list = candidateList();
+    UINT sel = 99, pages = 0;
+    if (list) {
+        DWORD flags = 0;
+        list->GetUpdatedFlags(&flags);
+        list->GetPageIndex(nullptr, 0, &pages);
+        Check((flags & TF_CLUIE_COUNT) && (flags & TF_CLUIE_STRING), "UpdatedFlags 含 COUNT、STRING");
+        list->SetSelection(1);
+        list->GetSelection(&sel);
+    }
+    Check(list && pages == 1 && sel == 1, "UILess：SetSelection 移動反白");
+    Check(list && SUCCEEDED(list->Finalize()), "UILess：Finalize");
+    expect += L"己";
+    Check(store->text == expect && !composing(), "Finalize 送出反白的「己」");
+    press('S'); press('U');
+    list = candidateList();
+    Check(list && SUCCEEDED(list->Abort()) && store->text == expect && !composing(),
+          "UILess：Abort 放棄組字");
+    list.Reset();
+    uiSink->showUi = TRUE;
+
+    // ---- 焦點與停用 ----
     press('A');
     ComPtr<ITfThreadMgrEventSink> tmSink;
     tip.As(&tmSink);
     tmSink->OnSetFocus(nullptr, docMgr.Get());
-    Check(store->text == L"我已什xy" && !composing(), "焦點切換時清掉組字區");
+    Check(store->text == expect && !composing() && !windowVisible(), "焦點切換時清掉組字區與候選");
     Check(press(VK_SPACE) == FALSE, "焦點切換後引擎已重設");
 
-    // 組字中停用輸入法。
     press('A');
     Check(SUCCEEDED(tip->Deactivate()), "Deactivate");
-    Check(store->text == L"我已什xy" && !composing(), "停用時清掉組字區");
+    Check(store->text == expect && !composing(), "停用時清掉組字區");
+    Check(uiSink->begins == uiSink->ends, "每個 BeginUIElement 都有 EndUIElement");
+    std::printf("       最後文件：%s\n", Utf8(store->text).c_str());
 
     keys.Reset();
     tmSink.Reset();
@@ -409,9 +762,17 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     docMgr->Pop(TF_POPF_ALL);
     context.Reset();
     docMgr.Reset();
+    {
+        ComPtr<ITfSource> src;
+        if (uiSinkCookie != TF_INVALID_COOKIE && SUCCEEDED(threadMgr.As(&src))) src->UnadviseSink(uiSinkCookie);
+    }
+    uiMgr.Reset();
+    compMgr.Reset();
     threadMgr->Deactivate();
+    uiSink->Release();
     store->Release();
 }
+
 
 }  // namespace
 
