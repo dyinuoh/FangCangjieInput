@@ -1,0 +1,10 @@
+# Link the C runtime statically: the TSF DLL is loaded into arbitrary host
+# processes and must not depend on the VC++ redistributable being installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

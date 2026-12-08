@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["core", "tools/dictc"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["方倉輸入法 contributors"]
+
+[profile.release]
+# The core is linked into a DLL that runs inside every application.
+# Keep unwinding so the FFI layer can catch panics instead of aborting the host.
+panic = "unwind"
+lto = true
+codegen-units = 1
+opt-level = "s"

@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- 方倉各 C++ 專案共用的設定：輸出位置、Rust target 對照、靜態 C runtime。 -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\'))</RepoRoot>
+    <PlatformDir Condition="'$(Platform)'=='Win32'">x86</PlatformDir>
+    <PlatformDir Condition="'$(Platform)'!='Win32'">$(Platform)</PlatformDir>
+    <RustTarget Condition="'$(Platform)'=='Win32'">i686-pc-windows-msvc</RustTarget>
+    <RustTarget Condition="'$(Platform)'=='x64'">x86_64-pc-windows-msvc</RustTarget>
+    <RustTarget Condition="'$(Platform)'=='ARM64'">aarch64-pc-windows-msvc</RustTarget>
+    <!-- Rust 引擎一律以 release 建置；Debug 只影響 C++ 部分。 -->
+    <CoreLibDir>$(RepoRoot)target\$(RustTarget)\release\</CoreLibDir>
+    <OutDir>$(RepoRoot)build\$(PlatformDir)\$(Configuration)\</OutDir>
+    <IntDir>$(RepoRoot)build\obj\$(ProjectName)\$(PlatformDir)\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <WarningLevel>Level4</WarningLevel>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <SDLCheck>true</SDLCheck>
+      <ConformanceMode>true</ConformanceMode>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(RepoRoot)core\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <!-- 與 Rust 的 crt-static 一致：靜態 C runtime，不依賴 VC++ 可轉散發套件。 -->
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>
+      <!-- 不定義 _DEBUG：Rust 引擎連結的是非除錯版 C runtime，兩邊必須一致。 -->
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <!-- 建置 C++ 前先以 cargo 建出對應架構的 fangcang_core.lib。 -->
+  <Target Name="BuildFangCangCore" BeforeTargets="ClCompile" Condition="'$(SkipCargo)'!='true'">
+    <Exec Command="cargo build --release -p fangcang-core --target $(RustTarget)" WorkingDirectory="$(RepoRoot)" />
+  </Target>
+</Project>

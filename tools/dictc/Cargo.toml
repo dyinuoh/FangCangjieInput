@@ -1,0 +1,10 @@
+[package]
+name = "dictc"
+description = "方倉詞庫編譯工具：碼表文字檔 → system.fcd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+fangcang-core = { path = "../../core" }

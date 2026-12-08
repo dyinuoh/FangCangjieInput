@@ -1,0 +1,17 @@
+### CangJie Input Method the 3rd Generation
+###
+### Supported Encodings : Unicode4.0、BIG5、GB18030、GBK、GB
+### Source of Software  : chinesecj.com (倉頡之友‧馬來西亞)
+### Author              : Roy Hiu-yueng Chan
+###
+### File header must not be modified.
+### This file must be encoded into UTF-8.
+###
+### ChangeLogs
+### Caius Chance <cchance AT redhat DOT com> | Date: 2008-12-23
+### - Converted from scim-tables to ibus-table format.
+...
+LICENSE =  Freely redistributable without restriction
+UUID = 5da9f4ef-ce1e-41af-b2a3-7bd4ac05eb51
+SERIAL_NUMBER = 2004111801
+AUTHOR = Roy Hiu-yeung Chan <roy.h.y.chan@gmail.com>
