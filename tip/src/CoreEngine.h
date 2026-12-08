@@ -27,6 +27,13 @@ struct CandidateSnapshot {
     }
 };
 
+// 組字區的完整狀態：文字、游標、每個 UTF-16 單位的顯示屬性（FC_ATTR_*）。
+struct PreeditState {
+    std::wstring text;
+    size_t caret = 0;
+    std::vector<uint8_t> attrs;
+};
+
 class CoreEngine {
 public:
     // 以共用的系統詞庫建立引擎；詞庫載入失敗時回傳 nullptr。
@@ -39,12 +46,18 @@ public:
     bool TestKey(const FcKey& key) const noexcept;
     bool ProcessKey(const FcKey& key) noexcept;
     bool IsComposing() const noexcept;
+    // 清掉一切，不送出。
     void Reset() noexcept;
+    // 組字區已選好的字放進待送出文字（丟掉打到一半的碼），其餘清掉。
+    void Flush() noexcept;
+    // 目前的候選是聯想詞。
+    bool IsAssociation() const noexcept;
 
     uint32_t Mode() const noexcept;
     void SetMode(uint32_t mode) noexcept;
 
     std::wstring Preedit() const;
+    PreeditState PreeditDetail() const;
     // 取出並清空待送出的文字。
     std::wstring TakeCommit();
 

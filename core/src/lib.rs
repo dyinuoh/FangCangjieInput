@@ -10,6 +10,7 @@ pub mod fcd;
 pub mod ffi;
 pub mod punct;
 pub mod radicals;
+pub mod wordcode;
 
 pub use engine::{CandidateItem, Engine, Key, KeyInput, Mode};
 pub use fcd::{Dict, FcdError, TableId};

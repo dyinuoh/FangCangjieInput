@@ -8,23 +8,39 @@
 namespace fc {
 namespace {
 
-// 輸入中：實線底線，文字與背景顏色交給應用程式。
-constexpr TF_DISPLAYATTRIBUTE kInputAttribute = {
-    {TF_CT_NONE, 0},  // crText
-    {TF_CT_NONE, 0},  // crBk
-    TF_LS_SOLID,      // lsStyle
-    FALSE,            // fBoldLine
-    {TF_CT_NONE, 0},  // crLine
-    TF_ATTR_INPUT,    // bAttr
+// 文字與背景顏色交給應用程式，只指定底線。
+constexpr TF_DISPLAYATTRIBUTE kAttributes[kDisplayAttributeCount] = {
+    // 輸入中的字根：虛線。
+    {{TF_CT_NONE, 0}, {TF_CT_NONE, 0}, TF_LS_DOT, FALSE, {TF_CT_NONE, 0}, TF_ATTR_INPUT},
+    // 已選好、還在組字區的字：實線。
+    {{TF_CT_NONE, 0}, {TF_CT_NONE, 0}, TF_LS_SOLID, FALSE, {TF_CT_NONE, 0}, TF_ATTR_CONVERTED},
+    // 正在改的字：粗實線。
+    {{TF_CT_NONE, 0}, {TF_CT_NONE, 0}, TF_LS_SOLID, TRUE, {TF_CT_NONE, 0}, TF_ATTR_TARGET_CONVERTED},
 };
 
-constexpr ULONG kAttributeCount = 1;
+constexpr const wchar_t* kDescriptions[kDisplayAttributeCount] = {
+    L"方倉輸入法：輸入中",
+    L"方倉輸入法：已選的字",
+    L"方倉輸入法：正在改的字",
+};
 
 }  // namespace
 
+const GUID* DisplayAttributeGuid(ULONG index) {
+    switch (index) {
+    case 0: return &GUID_FangCangDisplayAttributeInput;
+    case 1: return &GUID_FangCangDisplayAttributeConverted;
+    case 2: return &GUID_FangCangDisplayAttributeTarget;
+    default: return nullptr;
+    }
+}
+
 // ---- DisplayAttributeInfo ----
 
-DisplayAttributeInfo::DisplayAttributeInfo() { DllAddRef(); }
+DisplayAttributeInfo::DisplayAttributeInfo(ULONG index)
+    : index_(index < kDisplayAttributeCount ? index : 0) {
+    DllAddRef();
+}
 DisplayAttributeInfo::~DisplayAttributeInfo() { DllRelease(); }
 
 STDMETHODIMP DisplayAttributeInfo::QueryInterface(REFIID riid, void** ppv) {
@@ -48,19 +64,19 @@ STDMETHODIMP_(ULONG) DisplayAttributeInfo::Release() {
 
 STDMETHODIMP DisplayAttributeInfo::GetGUID(GUID* pguid) {
     if (!pguid) return E_INVALIDARG;
-    *pguid = GUID_FangCangDisplayAttributeInput;
+    *pguid = *DisplayAttributeGuid(index_);
     return S_OK;
 }
 
 STDMETHODIMP DisplayAttributeInfo::GetDescription(BSTR* pbstrDesc) {
     if (!pbstrDesc) return E_INVALIDARG;
-    *pbstrDesc = SysAllocString(L"方倉輸入法：輸入中");
+    *pbstrDesc = SysAllocString(kDescriptions[index_]);
     return *pbstrDesc ? S_OK : E_OUTOFMEMORY;
 }
 
 STDMETHODIMP DisplayAttributeInfo::GetAttributeInfo(TF_DISPLAYATTRIBUTE* pda) {
     if (!pda) return E_INVALIDARG;
-    *pda = kInputAttribute;
+    *pda = kAttributes[index_];
     return S_OK;
 }
 
@@ -110,8 +126,8 @@ STDMETHODIMP EnumDisplayAttributeInfo::Next(ULONG ulCount, ITfDisplayAttributeIn
     if (ulCount == 0) return S_OK;
     if (!rgInfo) return E_INVALIDARG;
     ULONG fetched = 0;
-    while (fetched < ulCount && index_ < kAttributeCount) {
-        auto* info = new (std::nothrow) DisplayAttributeInfo();
+    while (fetched < ulCount && index_ < kDisplayAttributeCount) {
+        auto* info = new (std::nothrow) DisplayAttributeInfo(index_);
         if (!info) break;
         rgInfo[fetched++] = info;
         ++index_;
@@ -126,8 +142,8 @@ STDMETHODIMP EnumDisplayAttributeInfo::Reset() {
 }
 
 STDMETHODIMP EnumDisplayAttributeInfo::Skip(ULONG ulCount) {
-    if (ulCount > kAttributeCount - index_) {
-        index_ = kAttributeCount;
+    if (ulCount > kDisplayAttributeCount - index_) {
+        index_ = kDisplayAttributeCount;
         return S_FALSE;
     }
     index_ += ulCount;

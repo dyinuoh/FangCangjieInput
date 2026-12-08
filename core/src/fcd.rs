@@ -1,42 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! system.fcd：編譯後的系統詞庫。
 //!
-//! M0 版的格式（format 1）只放單字碼表，每套碼表一個依碼排序的陣列，
-//! 以二分搜尋查詢。之後加入 FST 索引、詞與詞對時提升 format 版本號；
-//! 讀取端遇到不認得的版本一律拒絕，不猜。
+//! format 2（M2）：
+//! - 碼表：單字碼表（倉頡三代、五代）與詞碼表（依構詞規則算出的詞碼 → 詞），
+//!   每套一個依碼排序的陣列，以二分搜尋查詢。
+//! - 詞彙表（lexicon）：所有字與詞的頻率，依 UTF-8 文字排序，用來在組字區自動挑字
+//!   （這串字是不是詞、多常見）與聯想（以某些字開頭的詞）。
+//!
+//! 讀取端遇到不認得的版本一律拒絕，不猜。載入時完整驗證一次，之後直接讀位元組，
+//! 不另外建資料結構，所以可以直接查記憶體對映的檔案，各行程共用同一份實體記憶體。
 //!
 //! 版面（全部 little-endian）：
 //!
 //! ```text
 //! 檔頭 24 bytes
 //!   0  magic        b"FCD\0"
-//!   4  format       u32 = 1
-//!   8  table_count  u32
+//!   4  format       u32 = 2
+//!   8  table_count  u32（含 lexicon）
 //!  12  reserved     u32 = 0
 //!  16  checksum     u64  FNV-1a 64，涵蓋第 24 byte 之後的全部內容
-//! 碼表目錄，每套 20 bytes
+//! 目錄，每套 20 bytes
 //!   table_id u32, entry_count u32, entries_offset u32, strings_offset u32, strings_len u32
-//! 條目陣列，每筆 16 bytes，依 (code, 頻率由高到低, 字) 排序
+//! 碼表條目，每筆 16 bytes，依 (code, 頻率由高到低, 字) 排序
 //!   code [u8; 6]（a–z，不足補 0）, text_len u8, reserved u8, text_offset u32, freq u32
+//! lexicon 條目（table_id = 32），每筆 12 bytes，依 UTF-8 文字排序、不重複
+//!   text_offset u32, text_len u8, reserved [u8; 3], freq u32
 //! 字串區：UTF-8
 //! ```
 
+use std::cmp::Ordering;
 use std::fmt;
 
 pub const MAGIC: &[u8; 4] = b"FCD\0";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const MAX_CODE_LEN: usize = 6;
+/// lexicon 在目錄裡的代號。
+pub const LEXICON_ID: u32 = 32;
 
 const HEADER_LEN: usize = 24;
 const DIR_ENTRY_LEN: usize = 20;
 const ENTRY_LEN: usize = 16;
+const LEX_ENTRY_LEN: usize = 12;
 
 /// 碼表代號。數值寫進檔案，不可更動。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum TableId {
+    /// 倉頡三代單字碼表。
     Cangjie3 = 1,
+    /// 倉頡五代單字碼表。
     Cangjie5 = 2,
+    /// 以三代單字碼、規則一（首尾四碼）算出的詞碼。
+    Words3R1 = 16,
+    /// 以三代單字碼、規則二（RIME 五碼構詞）算出的詞碼。
+    Words3R2 = 17,
+    /// 以五代單字碼、規則一算出的詞碼。
+    Words5R1 = 18,
+    /// 以五代單字碼、規則二算出的詞碼。
+    Words5R2 = 19,
 }
 
 impl TableId {
@@ -44,6 +65,10 @@ impl TableId {
         match v {
             1 => Some(TableId::Cangjie3),
             2 => Some(TableId::Cangjie5),
+            16 => Some(TableId::Words3R1),
+            17 => Some(TableId::Words3R2),
+            18 => Some(TableId::Words5R1),
+            19 => Some(TableId::Words5R2),
             _ => None,
         }
     }
@@ -75,7 +100,7 @@ impl fmt::Display for FcdError {
             FcdError::BadCode => write!(f, "倉頡碼含有 a–z 以外的字元"),
             FcdError::UnknownTable(t) => write!(f, "未知的碼表代號 {t}"),
             FcdError::DuplicateTable(t) => write!(f, "碼表 {t} 重複"),
-            FcdError::Unsorted => write!(f, "條目未依碼排序"),
+            FcdError::Unsorted => write!(f, "條目未依順序排列或重複"),
         }
     }
 }
@@ -93,7 +118,7 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
 }
 
 fn u32_at(d: &[u8], off: usize) -> Result<u32, FcdError> {
-    let s = d.get(off..off + 4).ok_or(FcdError::OutOfBounds)?;
+    let s = d.get(off..off.checked_add(4).ok_or(FcdError::OutOfBounds)?).ok_or(FcdError::OutOfBounds)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -104,45 +129,59 @@ fn u64_at(d: &[u8], off: usize) -> Result<u64, FcdError> {
     Ok(u64::from_le_bytes(b))
 }
 
-/// 已驗證過的一筆碼表條目。
-#[derive(Clone, Debug)]
-struct Entry {
-    code: [u8; MAX_CODE_LEN],
-    text_start: u32,
-    text_len: u8,
-    freq: u32,
+/// 已驗證過的位元組：直接讀，不再檢查範圍（範圍在載入時驗證過）。
+fn rd32(d: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]])
 }
 
-#[derive(Clone, Debug)]
+fn code_len(code: &[u8]) -> usize {
+    code.iter().position(|&c| c == 0).unwrap_or(code.len())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Section {
+    count: usize,
+    entries_off: usize,
+    strings_off: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Table {
     id: TableId,
-    entries: Vec<Entry>,
-    strings_start: usize,
+    sec: Section,
 }
 
-/// 載入到記憶體的系統詞庫。建立時已完整驗證，查詢不會失敗也不會 panic。
+enum Bytes {
+    Owned(Box<[u8]>),
+    Static(&'static [u8]),
+}
+
+/// 載入的系統詞庫。建立時已完整驗證，查詢不會失敗也不會 panic。
 pub struct Dict {
-    data: Box<[u8]>,
+    data: Bytes,
     tables: Vec<Table>,
+    lexicon: Option<Section>,
+    total_freq: u64,
 }
 
 impl fmt::Debug for Dict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dict")
-            .field("bytes", &self.data.len())
-            .field("tables", &self.tables.iter().map(|t| (t.id, t.entries.len())).collect::<Vec<_>>())
+            .field("bytes", &self.bytes().len())
+            .field("tables", &self.tables.iter().map(|t| (t.id, t.sec.count)).collect::<Vec<_>>())
+            .field("lexicon", &self.lexicon.map_or(0, |l| l.count))
             .finish()
     }
 }
 
-/// 一個候選字及其系統頻率。
+/// 一個候選字（詞）及其系統頻率。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate<'a> {
     pub text: &'a str,
     pub freq: u32,
 }
 
-/// 萬用字元查詢的一筆結果，附上實際的碼。
+/// 萬用字元或前綴查詢的一筆結果，附上實際的碼。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match<'a> {
     pub text: &'a str,
@@ -187,84 +226,136 @@ fn code_key(code: &str) -> Option<[u8; MAX_CODE_LEN]> {
     Some(k)
 }
 
+/// 讀目錄中一項的範圍並檢查。
+fn section(d: &[u8], dir: usize, entry_len: usize) -> Result<(Section, usize), FcdError> {
+    let count = u32_at(d, dir + 4)? as usize;
+    let entries_off = u32_at(d, dir + 8)? as usize;
+    let strings_off = u32_at(d, dir + 12)? as usize;
+    let strings_len = u32_at(d, dir + 16)? as usize;
+    let entries_end = count
+        .checked_mul(entry_len)
+        .and_then(|n| n.checked_add(entries_off))
+        .ok_or(FcdError::OutOfBounds)?;
+    let strings_end = strings_off.checked_add(strings_len).ok_or(FcdError::OutOfBounds)?;
+    if entries_off < HEADER_LEN || entries_end > d.len() || strings_end > d.len() {
+        return Err(FcdError::OutOfBounds);
+    }
+    Ok((Section { count, entries_off, strings_off }, strings_len))
+}
+
+fn check_text(strings: &[u8], start: usize, len: usize) -> Result<&[u8], FcdError> {
+    let t = strings.get(start..start + len).ok_or(FcdError::OutOfBounds)?;
+    if t.is_empty() || std::str::from_utf8(t).is_err() {
+        return Err(FcdError::BadText);
+    }
+    Ok(t)
+}
+
 impl Dict {
     /// 從位元組載入並驗證詞庫（會複製一份）。
     pub fn from_bytes(bytes: &[u8]) -> Result<Dict, FcdError> {
-        let data: Box<[u8]> = bytes.into();
+        Self::load(Bytes::Owned(bytes.into()))
+    }
+
+    /// 直接使用呼叫端的記憶體（例如記憶體對映的檔案），不複製。
+    ///
+    /// # Safety
+    /// `bytes` 在回傳的 `Dict`（及其所有複本）存在期間都必須有效且不被修改。
+    pub unsafe fn from_static(bytes: &'static [u8]) -> Result<Dict, FcdError> {
+        Self::load(Bytes::Static(bytes))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.data {
+            Bytes::Owned(b) => b,
+            Bytes::Static(b) => b,
+        }
+    }
+
+    fn load(data: Bytes) -> Result<Dict, FcdError> {
+        let mut dict = Dict { data, tables: Vec::new(), lexicon: None, total_freq: 0 };
+        let (tables, lexicon, total) = Self::validate(dict.bytes())?;
+        dict.tables = tables;
+        dict.lexicon = lexicon;
+        dict.total_freq = total;
+        Ok(dict)
+    }
+
+    fn validate(data: &[u8]) -> Result<(Vec<Table>, Option<Section>, u64), FcdError> {
         if data.len() < HEADER_LEN {
             return Err(FcdError::TooShort);
         }
         if &data[0..4] != MAGIC {
             return Err(FcdError::BadMagic);
         }
-        let version = u32_at(&data, 4)?;
+        let version = u32_at(data, 4)?;
         if version != FORMAT_VERSION {
             return Err(FcdError::UnsupportedVersion(version));
         }
-        let table_count = u32_at(&data, 8)? as usize;
-        let checksum = u64_at(&data, 16)?;
+        let table_count = u32_at(data, 8)? as usize;
+        let checksum = u64_at(data, 16)?;
         if fnv1a64(&data[HEADER_LEN..]) != checksum {
             return Err(FcdError::ChecksumMismatch);
         }
 
         let mut tables: Vec<Table> = Vec::with_capacity(table_count.min(16));
+        let mut lexicon = None;
+        let mut total = 0u64;
         for t in 0..table_count {
-            let dir = HEADER_LEN
-                .checked_add(t.checked_mul(DIR_ENTRY_LEN).ok_or(FcdError::OutOfBounds)?)
+            let dir = t
+                .checked_mul(DIR_ENTRY_LEN)
+                .and_then(|n| n.checked_add(HEADER_LEN))
                 .ok_or(FcdError::OutOfBounds)?;
-            let raw_id = u32_at(&data, dir)?;
+            let raw_id = u32_at(data, dir)?;
+
+            if raw_id == LEXICON_ID {
+                if lexicon.is_some() {
+                    return Err(FcdError::DuplicateTable(raw_id));
+                }
+                let (sec, slen) = section(data, dir, LEX_ENTRY_LEN)?;
+                let strings = &data[sec.strings_off..sec.strings_off + slen];
+                let mut prev: Option<&[u8]> = None;
+                for i in 0..sec.count {
+                    let e = sec.entries_off + i * LEX_ENTRY_LEN;
+                    let start = rd32(data, e) as usize;
+                    let len = data[e + 4] as usize;
+                    let text = check_text(strings, start, len)?;
+                    if prev.is_some_and(|p| p >= text) {
+                        return Err(FcdError::Unsorted);
+                    }
+                    prev = Some(text);
+                    total += rd32(data, e + 8) as u64;
+                }
+                lexicon = Some(sec);
+                continue;
+            }
+
             let id = TableId::from_u32(raw_id).ok_or(FcdError::UnknownTable(raw_id))?;
             if tables.iter().any(|x| x.id == id) {
                 return Err(FcdError::DuplicateTable(raw_id));
             }
-            let count = u32_at(&data, dir + 4)? as usize;
-            let entries_off = u32_at(&data, dir + 8)? as usize;
-            let strings_off = u32_at(&data, dir + 12)? as usize;
-            let strings_len = u32_at(&data, dir + 16)? as usize;
-
-            let entries_end = count
-                .checked_mul(ENTRY_LEN)
-                .and_then(|n| n.checked_add(entries_off))
-                .ok_or(FcdError::OutOfBounds)?;
-            let strings_end = strings_off.checked_add(strings_len).ok_or(FcdError::OutOfBounds)?;
-            if entries_end > data.len() || strings_end > data.len() {
-                return Err(FcdError::OutOfBounds);
-            }
-            let strings = &data[strings_off..strings_end];
-
-            let mut entries = Vec::with_capacity(count);
-            for i in 0..count {
-                let e = entries_off + i * ENTRY_LEN;
-                let mut code = [0u8; MAX_CODE_LEN];
-                code.copy_from_slice(&data[e..e + MAX_CODE_LEN]);
-                let code_len = code.iter().position(|&c| c == 0).unwrap_or(MAX_CODE_LEN);
-                if code_len == 0
-                    || !code[..code_len].iter().all(|c| c.is_ascii_lowercase())
-                    || !code[code_len..].iter().all(|&c| c == 0)
+            let (sec, slen) = section(data, dir, ENTRY_LEN)?;
+            let strings = &data[sec.strings_off..sec.strings_off + slen];
+            let mut prev: Option<&[u8]> = None;
+            for i in 0..sec.count {
+                let e = sec.entries_off + i * ENTRY_LEN;
+                let code = &data[e..e + MAX_CODE_LEN];
+                let n = code_len(code);
+                if n == 0
+                    || !code[..n].iter().all(|c| c.is_ascii_lowercase())
+                    || !code[n..].iter().all(|&c| c == 0)
                 {
                     return Err(FcdError::BadCode);
                 }
-                let text_len = data[e + 6];
-                let text_start = u32_at(&data, e + 8)?;
-                let freq = u32_at(&data, e + 12)?;
-                let s = text_start as usize;
-                let text = strings
-                    .get(s..s + text_len as usize)
-                    .ok_or(FcdError::OutOfBounds)?;
-                if text.is_empty() || std::str::from_utf8(text).is_err() {
-                    return Err(FcdError::BadText);
+                check_text(strings, rd32(data, e + 8) as usize, data[e + 6] as usize)?;
+                if prev.is_some_and(|p| p > code) {
+                    return Err(FcdError::Unsorted);
                 }
-                if let Some(prev) = entries.last() {
-                    let prev: &Entry = prev;
-                    if prev.code > code {
-                        return Err(FcdError::Unsorted);
-                    }
-                }
-                entries.push(Entry { code, text_start, text_len, freq });
+                prev = Some(code);
             }
-            tables.push(Table { id, entries, strings_start: strings_off });
+            tables.push(Table { id, sec });
         }
-        Ok(Dict { data, tables })
+        Ok((tables, lexicon, total))
     }
 
     pub fn has_table(&self, id: TableId) -> bool {
@@ -276,13 +367,73 @@ impl Dict {
     }
 
     pub fn entry_count(&self, id: TableId) -> usize {
-        self.tables.iter().find(|t| t.id == id).map_or(0, |t| t.entries.len())
+        self.table(id).map_or(0, |t| t.sec.count)
     }
 
-    fn text<'a>(&'a self, t: &Table, e: &Entry) -> &'a str {
-        let s = t.strings_start + e.text_start as usize;
-        // 已在 from_bytes 驗證過範圍與 UTF-8。
-        std::str::from_utf8(&self.data[s..s + e.text_len as usize]).unwrap_or("")
+    /// lexicon 的筆數。
+    pub fn lexicon_len(&self) -> usize {
+        self.lexicon.map_or(0, |l| l.count)
+    }
+
+    /// lexicon 全部頻率的總和（把頻率換成機率用）。
+    pub fn total_freq(&self) -> u64 {
+        self.total_freq
+    }
+
+    fn table(&self, id: TableId) -> Option<&Table> {
+        self.tables.iter().find(|t| t.id == id)
+    }
+
+    // ---- 碼表條目 ----
+
+    fn code_at(&self, t: &Table, i: usize) -> &[u8] {
+        let e = t.sec.entries_off + i * ENTRY_LEN;
+        &self.bytes()[e..e + MAX_CODE_LEN]
+    }
+
+    fn freq_at(&self, t: &Table, i: usize) -> u32 {
+        rd32(self.bytes(), t.sec.entries_off + i * ENTRY_LEN + 12)
+    }
+
+    fn text_at(&self, t: &Table, i: usize) -> &str {
+        let d = self.bytes();
+        let e = t.sec.entries_off + i * ENTRY_LEN;
+        let s = t.sec.strings_off + rd32(d, e + 8) as usize;
+        // 已在載入時驗證過範圍與 UTF-8。
+        std::str::from_utf8(&d[s..s + d[e + 6] as usize]).unwrap_or("")
+    }
+
+    /// 第一個 `code >= key` 的位置。
+    fn lower_bound(&self, t: &Table, key: &[u8]) -> usize {
+        let (mut lo, mut hi) = (0, t.sec.count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.code_at(t, mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// 碼以 `prefix` 開頭的條目範圍。
+    fn prefix_range(&self, t: &Table, prefix: &[u8]) -> (usize, usize) {
+        if prefix.is_empty() {
+            return (0, t.sec.count);
+        }
+        let lo = self.lower_bound(t, prefix);
+        // [lo, count) 中以 prefix 開頭的條目連在一起，再二分找出結尾。
+        let (mut a, mut b) = (lo, t.sec.count);
+        while a < b {
+            let mid = (a + b) / 2;
+            if self.code_at(t, mid).starts_with(prefix) {
+                a = mid + 1;
+            } else {
+                b = mid;
+            }
+        }
+        (lo, a)
     }
 
     /// 萬用字元查詢：`?` 代表恰好一碼，`*` 代表零或多碼；其餘須為 a–z。
@@ -297,39 +448,38 @@ impl Dict {
         {
             return Vec::new();
         }
-        let Some(t) = self.tables.iter().find(|t| t.id == table) else { return Vec::new() };
+        let Some(t) = self.table(table) else { return Vec::new() };
 
         // 開頭的固定字母可以先用二分搜尋縮小範圍。
         let lit_len = p.iter().position(|&c| c == b'*' || c == b'?').unwrap_or(p.len());
-        let (lo, hi) = if lit_len == 0 {
-            (0, t.entries.len())
-        } else {
-            let prefix = &p[..lit_len];
-            let lo = t.entries.partition_point(|e| &e.code[..] < prefix);
-            let hi = lo + t.entries[lo..].partition_point(|e| e.code.starts_with(prefix));
-            (lo, hi)
-        };
+        let (lo, hi) = self.prefix_range(t, &p[..lit_len]);
 
-        let mut found: Vec<(&Entry, usize)> = Vec::new();
-        for e in &t.entries[lo..hi] {
-            let len = e.code.iter().position(|&c| c == 0).unwrap_or(MAX_CODE_LEN);
-            if wildcard_match(p, &e.code[..len]) {
-                found.push((e, len));
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for i in lo..hi {
+            let code = self.code_at(t, i);
+            let len = code_len(code);
+            if wildcard_match(p, &code[..len]) {
+                found.push((i, len));
             }
         }
-        found.sort_by(|(a, al), (b, bl)| b.freq.cmp(&a.freq).then(al.cmp(bl)).then(a.code.cmp(&b.code)));
+        found.sort_by(|&(a, al), &(b, bl)| {
+            self.freq_at(t, b)
+                .cmp(&self.freq_at(t, a))
+                .then(al.cmp(&bl))
+                .then(self.code_at(t, a).cmp(self.code_at(t, b)))
+        });
 
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for (e, len) in found {
-            let text = self.text(t, e);
+        for (i, len) in found {
+            let text = self.text_at(t, i);
             if !seen.insert(text) {
                 continue;
             }
             out.push(Match {
                 text,
-                code: String::from_utf8_lossy(&e.code[..len]).into_owned(),
-                freq: e.freq,
+                code: String::from_utf8_lossy(&self.code_at(t, i)[..len]).into_owned(),
+                freq: self.freq_at(t, i),
             });
             if out.len() >= limit {
                 break;
@@ -338,15 +488,90 @@ impl Dict {
         out
     }
 
-    /// 查完整碼對應的字，依頻率由高到低（同頻依檔案順序，即碼位）。
+    /// 查完整碼對應的字（詞），依頻率由高到低（同頻依文字）。
     pub fn lookup(&self, table: TableId, code: &str) -> Vec<Candidate<'_>> {
         let Some(key) = code_key(code) else { return Vec::new() };
-        let Some(t) = self.tables.iter().find(|t| t.id == table) else { return Vec::new() };
-        let start = t.entries.partition_point(|e| e.code < key);
-        t.entries[start..]
-            .iter()
-            .take_while(|e| e.code == key)
-            .map(|e| Candidate { text: self.text(t, e), freq: e.freq })
+        let Some(t) = self.table(table) else { return Vec::new() };
+        let start = self.lower_bound(t, &key);
+        (start..t.sec.count)
+            .take_while(|&i| self.code_at(t, i) == key)
+            .map(|i| Candidate { text: self.text_at(t, i), freq: self.freq_at(t, i) })
+            .collect()
+    }
+
+    /// 某個字在單字碼表中的所有碼（反查，供算詞碼與測試用；線性掃描，不在按鍵路徑上用）。
+    pub fn codes_of(&self, table: TableId, text: &str) -> Vec<String> {
+        let Some(t) = self.table(table) else { return Vec::new() };
+        (0..t.sec.count)
+            .filter(|&i| self.text_at(t, i) == text)
+            .map(|i| {
+                let c = self.code_at(t, i);
+                String::from_utf8_lossy(&c[..code_len(c)]).into_owned()
+            })
+            .collect()
+    }
+
+    // ---- lexicon ----
+
+    fn lex_text(&self, l: &Section, i: usize) -> &[u8] {
+        let d = self.bytes();
+        let e = l.entries_off + i * LEX_ENTRY_LEN;
+        let s = l.strings_off + rd32(d, e) as usize;
+        &d[s..s + d[e + 4] as usize]
+    }
+
+    fn lex_freq(&self, l: &Section, i: usize) -> u32 {
+        rd32(self.bytes(), l.entries_off + i * LEX_ENTRY_LEN + 8)
+    }
+
+    fn lex_lower_bound(&self, l: &Section, key: &[u8]) -> usize {
+        let (mut lo, mut hi) = (0, l.count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.lex_text(l, mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// 字或詞在 lexicon 裡的頻率；不在 lexicon 時回傳 None。
+    pub fn word_freq(&self, text: &str) -> Option<u32> {
+        let l = self.lexicon.as_ref()?;
+        let key = text.as_bytes();
+        let i = self.lex_lower_bound(l, key);
+        (i < l.count && self.lex_text(l, i) == key).then(|| self.lex_freq(l, i))
+    }
+
+    /// 以 `prefix` 開頭、比它長的詞，回傳去掉 prefix 後的部分，依頻率由高到低，最多 `limit` 筆。
+    pub fn continuations(&self, prefix: &str, limit: usize) -> Vec<Candidate<'_>> {
+        let Some(l) = self.lexicon.as_ref() else { return Vec::new() };
+        let key = prefix.as_bytes();
+        if key.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let lo = self.lex_lower_bound(l, key);
+        let mut found: Vec<(u32, usize)> = Vec::new();
+        for i in lo..l.count {
+            let t = self.lex_text(l, i);
+            if !t.starts_with(key) {
+                break;
+            }
+            if t.len() > key.len() {
+                found.push((self.lex_freq(l, i), i));
+            }
+        }
+        // 頻率高的先；同頻依文字，結果穩定。
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        found
+            .into_iter()
+            .take(limit)
+            .map(|(freq, i)| {
+                let t = self.lex_text(l, i);
+                Candidate { text: std::str::from_utf8(&t[key.len()..]).unwrap_or(""), freq }
+            })
             .collect()
     }
 }
@@ -359,12 +584,24 @@ pub struct SourceEntry {
     pub freq: u32,
 }
 
-/// 把各碼表的原始條目編成 system.fcd 位元組。
-pub fn write(tables: &[(TableId, Vec<SourceEntry>)]) -> Result<Vec<u8>, FcdError> {
-    let mut body: Vec<u8> = Vec::new();
-    let dir_len = tables.len() * DIR_ENTRY_LEN;
-    // 目錄先佔位，最後填回。
-    body.resize(dir_len, 0);
+fn to_u32(v: usize) -> Result<u32, FcdError> {
+    u32::try_from(v).map_err(|_| FcdError::OutOfBounds)
+}
+
+fn put_dir(body: &mut [u8], index: usize, id: u32, count: usize, eoff: usize, soff: usize, slen: usize) -> Result<(), FcdError> {
+    let d = index * DIR_ENTRY_LEN;
+    body[d..d + 4].copy_from_slice(&id.to_le_bytes());
+    body[d + 4..d + 8].copy_from_slice(&to_u32(count)?.to_le_bytes());
+    body[d + 8..d + 12].copy_from_slice(&to_u32(eoff)?.to_le_bytes());
+    body[d + 12..d + 16].copy_from_slice(&to_u32(soff)?.to_le_bytes());
+    body[d + 16..d + 20].copy_from_slice(&to_u32(slen)?.to_le_bytes());
+    Ok(())
+}
+
+/// 把各碼表與 lexicon（字詞、頻率）編成 system.fcd 位元組。lexicon 可為空（不寫入）。
+pub fn write(tables: &[(TableId, Vec<SourceEntry>)], lexicon: &[(String, u32)]) -> Result<Vec<u8>, FcdError> {
+    let n_dir = tables.len() + usize::from(!lexicon.is_empty());
+    let mut body: Vec<u8> = vec![0; n_dir * DIR_ENTRY_LEN];
     let mut seen = Vec::new();
 
     for (ti, (id, src)) in tables.iter().enumerate() {
@@ -382,12 +619,7 @@ pub fn write(tables: &[(TableId, Vec<SourceEntry>)]) -> Result<Vec<u8>, FcdError
                 return Err(FcdError::BadText);
             }
         }
-        items.sort_by(|a, b| {
-            a.code
-                .cmp(&b.code)
-                .then(b.freq.cmp(&a.freq))
-                .then(a.text.cmp(&b.text))
-        });
+        items.sort_by(|a, b| a.code.cmp(&b.code).then(b.freq.cmp(&a.freq)).then(a.text.cmp(&b.text)));
         // 同碼同字只留頻率最高的一筆（排序後第一筆）。
         let mut keep = std::collections::HashSet::new();
         items.retain(|e| keep.insert((e.code.as_str(), e.text.as_str())));
@@ -397,11 +629,15 @@ pub fn write(tables: &[(TableId, Vec<SourceEntry>)]) -> Result<Vec<u8>, FcdError
         let mut offsets: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
         let mut entry_bytes: Vec<u8> = Vec::with_capacity(items.len() * ENTRY_LEN);
         for e in &items {
-            let off = *offsets.entry(e.text.as_str()).or_insert_with(|| {
-                let o = strings.len() as u32;
-                strings.extend_from_slice(e.text.as_bytes());
-                o
-            });
+            let off = match offsets.get(e.text.as_str()) {
+                Some(&o) => o,
+                None => {
+                    let o = to_u32(strings.len())?;
+                    strings.extend_from_slice(e.text.as_bytes());
+                    offsets.insert(e.text.as_str(), o);
+                    o
+                }
+            };
             let key = code_key(&e.code).ok_or(FcdError::BadCode)?;
             entry_bytes.extend_from_slice(&key);
             entry_bytes.push(e.text.len() as u8);
@@ -414,24 +650,57 @@ pub fn write(tables: &[(TableId, Vec<SourceEntry>)]) -> Result<Vec<u8>, FcdError
         body.extend_from_slice(&entry_bytes);
         let strings_off = HEADER_LEN + body.len();
         body.extend_from_slice(&strings);
+        put_dir(&mut body, ti, *id as u32, items.len(), entries_off, strings_off, strings.len())?;
+    }
 
-        let to_u32 = |v: usize| u32::try_from(v).map_err(|_| FcdError::OutOfBounds);
-        let d = ti * DIR_ENTRY_LEN;
-        body[d..d + 4].copy_from_slice(&(*id as u32).to_le_bytes());
-        body[d + 4..d + 8].copy_from_slice(&to_u32(items.len())?.to_le_bytes());
-        body[d + 8..d + 12].copy_from_slice(&to_u32(entries_off)?.to_le_bytes());
-        body[d + 12..d + 16].copy_from_slice(&to_u32(strings_off)?.to_le_bytes());
-        body[d + 16..d + 20].copy_from_slice(&to_u32(strings.len())?.to_le_bytes());
+    if !lexicon.is_empty() {
+        let mut items: Vec<&(String, u32)> = lexicon.iter().collect();
+        for (t, _) in &items {
+            if t.is_empty() || t.len() > u8::MAX as usize {
+                return Err(FcdError::BadText);
+            }
+        }
+        // 依 UTF-8 位元組排序；同一個字詞只留頻率最高的。
+        items.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then(b.1.cmp(&a.1)));
+        items.dedup_by(|b, a| a.0 == b.0);
+
+        let mut strings: Vec<u8> = Vec::new();
+        let mut entry_bytes: Vec<u8> = Vec::with_capacity(items.len() * LEX_ENTRY_LEN);
+        for (t, f) in &items {
+            entry_bytes.extend_from_slice(&to_u32(strings.len())?.to_le_bytes());
+            entry_bytes.push(t.len() as u8);
+            entry_bytes.extend_from_slice(&[0, 0, 0]);
+            entry_bytes.extend_from_slice(&f.to_le_bytes());
+            strings.extend_from_slice(t.as_bytes());
+        }
+        let entries_off = HEADER_LEN + body.len();
+        body.extend_from_slice(&entry_bytes);
+        let strings_off = HEADER_LEN + body.len();
+        body.extend_from_slice(&strings);
+        put_dir(&mut body, tables.len(), LEXICON_ID, items.len(), entries_off, strings_off, strings.len())?;
     }
 
     let mut out = Vec::with_capacity(HEADER_LEN + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+    out.extend_from_slice(&to_u32(n_dir)?.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&fnv1a64(&body).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+impl PartialOrd for Candidate<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Candidate<'_> {
+    /// 頻率高的排前，同頻依文字。
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.freq.cmp(&self.freq).then(self.text.cmp(other.text))
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +711,7 @@ pub(crate) mod tests {
         SourceEntry { code: code.into(), text: text.into(), freq }
     }
 
+    /// 測試用的小詞庫：單字取自真實碼表，詞碼依規則一、二算出，頻率近似 phrase.occ。
     pub(crate) fn sample_dict() -> Dict {
         let c3 = vec![
             se("l", "中", 80888),
@@ -454,17 +724,49 @@ pub(crate) mod tests {
             se("hqi", "我", 90000),
             se("oan", "們", 70000),
             se("mbwu", "電", 26393),
+            se("bvvw", "腦", 6878),
+            se("hbu", "自", 30000),
+            se("oin", "今", 19140),
+            se("mk", "天", 41410),
+            se("onmk", "侯", 431),
+            se("ir", "台", 53731),
+            se("egcrf", "灣", 20000),
+            se("mf", "下", 40000),
         ];
         let c5 = vec![se("l", "中", 80888)];
-        Dict::from_bytes(&write(&[(TableId::Cangjie3, c3), (TableId::Cangjie5, c5)]).unwrap())
-            .unwrap()
+        let w1 = vec![
+            se("llyk", "中文", 1960),
+            se("mubw", "電腦", 4748),
+            se("onmk", "今天", 9490),
+            se("hion", "我們", 39591),
+            se("husu", "自己", 35000),
+            se("mfoj", "下午", 5000),
+            se("iref", "台灣", 24111),
+        ];
+        let w2 = vec![se("llyk", "中文", 1960), se("mubvw", "電腦", 4748)];
+        let mut lex: Vec<(String, u32)> = c3.iter().map(|e| (e.text.clone(), e.freq)).collect();
+        lex.extend(w1.iter().map(|e| (e.text.clone(), e.freq)));
+        lex.extend([("台北".to_string(), 9797), ("台北市".to_string(), 3473), ("電影".to_string(), 8000)]);
+        Dict::from_bytes(
+            &write(
+                &[
+                    (TableId::Cangjie3, c3),
+                    (TableId::Cangjie5, c5),
+                    (TableId::Words3R1, w1),
+                    (TableId::Words3R2, w2),
+                ],
+                &lex,
+            )
+            .unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
     fn roundtrip_and_order() {
         let d = sample_dict();
         assert!(d.has_table(TableId::Cangjie3));
-        assert_eq!(d.entry_count(TableId::Cangjie3), 10);
+        assert_eq!(d.entry_count(TableId::Cangjie3), 18);
         let su: Vec<_> = d.lookup(TableId::Cangjie3, "su").iter().map(|c| c.text).collect();
         assert_eq!(su, ["已", "己", "巳"]);
         assert_eq!(d.lookup(TableId::Cangjie3, "l")[0].text, "中");
@@ -473,6 +775,34 @@ pub(crate) mod tests {
         assert!(d.lookup(TableId::Cangjie3, "ABC").is_empty());
         assert!(d.lookup(TableId::Cangjie3, "abcdefg").is_empty());
         assert_eq!(d.lookup(TableId::Cangjie5, "l").len(), 1);
+        assert_eq!(d.lookup(TableId::Words3R1, "onmk")[0].text, "今天");
+        assert_eq!(d.codes_of(TableId::Cangjie3, "我"), ["hqi"]);
+    }
+
+    #[test]
+    fn static_bytes_need_no_copy() {
+        let bytes = write(&[(TableId::Cangjie3, vec![se("a", "日", 1)])], &[]).unwrap();
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let d = unsafe { Dict::from_static(leaked) }.unwrap();
+        assert_eq!(d.lookup(TableId::Cangjie3, "a")[0].text, "日");
+        assert_eq!(d.lexicon_len(), 0);
+        assert_eq!(d.word_freq("日"), None);
+    }
+
+    #[test]
+    fn lexicon_lookup_and_continuations() {
+        let d = sample_dict();
+        assert_eq!(d.word_freq("自己"), Some(35000));
+        assert_eq!(d.word_freq("自已"), None);
+        assert_eq!(d.word_freq("我"), Some(90000));
+        assert!(d.total_freq() > 0);
+        let c: Vec<_> = d.continuations("台", 10).iter().map(|c| c.text).collect();
+        assert_eq!(c, ["灣", "北", "北市"]);
+        assert_eq!(d.continuations("台", 1).len(), 1);
+        assert!(d.continuations("台北市", 10).is_empty());
+        assert!(d.continuations("", 10).is_empty());
+        let c: Vec<_> = d.continuations("電", 10).iter().map(|c| c.text).collect();
+        assert_eq!(c, ["影", "腦"]);
     }
 
     #[test]
@@ -494,14 +824,17 @@ pub(crate) mod tests {
         let r: Vec<_> = d.search(TableId::Cangjie3, "s?", 10).iter().map(|m| m.text).collect();
         assert_eq!(r, ["已", "己", "巳"]);
         let r = d.search(TableId::Cangjie3, "*n", 10);
-        assert_eq!(r.len(), 1);
+        assert_eq!(r.len(), 2);
         assert_eq!((r[0].text, r[0].code.as_str()), ("們", "oan"));
         let r: Vec<_> = d.search(TableId::Cangjie3, "o*", 10).iter().map(|m| m.text).collect();
-        assert_eq!(r, ["們", "什", "午"]);
+        assert_eq!(r, ["們", "今", "什", "午", "侯"]);
         assert_eq!(d.search(TableId::Cangjie3, "o*", 2).len(), 2);
         assert!(d.search(TableId::Cangjie3, "**", 10).is_empty());
         assert!(d.search(TableId::Cangjie3, "a1", 10).is_empty());
         assert!(d.search(TableId::Cangjie3, "*z", 10).is_empty());
+        // 前綴補全：h 開頭的詞碼。
+        let r: Vec<_> = d.search(TableId::Words3R1, "h*", 10).iter().map(|m| m.text).collect();
+        assert_eq!(r, ["我們", "自己"]);
     }
 
     #[test]
@@ -513,7 +846,7 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_corruption() {
-        let bytes = write(&[(TableId::Cangjie3, vec![se("a", "日", 1)])]).unwrap();
+        let bytes = write(&[(TableId::Cangjie3, vec![se("a", "日", 1)])], &[("日".into(), 1)]).unwrap();
         assert!(Dict::from_bytes(&bytes).is_ok());
 
         assert_eq!(Dict::from_bytes(&bytes[..10]).unwrap_err(), FcdError::TooShort);
@@ -537,41 +870,65 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn rejects_bad_offsets_even_with_valid_checksum() {
-        let mut bytes = write(&[(TableId::Cangjie3, vec![se("a", "日", 1)])]).unwrap();
-        // 把 entry_count 改成很大，再重算校驗碼。
-        bytes[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+    fn resum(bytes: &mut [u8]) {
         let sum = fnv1a64(&bytes[HEADER_LEN..]);
         bytes[16..24].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    #[test]
+    fn rejects_bad_offsets_even_with_valid_checksum() {
+        let mut bytes = write(&[(TableId::Cangjie3, vec![se("a", "日", 1)])], &[]).unwrap();
+        // 把 entry_count 改成很大，再重算校驗碼。
+        bytes[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+        resum(&mut bytes);
         assert_eq!(Dict::from_bytes(&bytes).unwrap_err(), FcdError::OutOfBounds);
+
+        // lexicon 的文字位移超出字串區。
+        let mut bytes = write(&[], &[("日".into(), 1)]).unwrap();
+        let eoff = u32_at(&bytes, HEADER_LEN + 8).unwrap() as usize;
+        bytes[eoff..eoff + 4].copy_from_slice(&1000u32.to_le_bytes());
+        resum(&mut bytes);
+        assert_eq!(Dict::from_bytes(&bytes).unwrap_err(), FcdError::OutOfBounds);
+
+        // 每個位元組被改壞（並重算校驗碼）都不能 panic。
+        let good = write(&[(TableId::Cangjie3, vec![se("a", "日", 1), se("b", "月", 2)])], &[("日".into(), 1), ("月".into(), 2)]).unwrap();
+        for i in HEADER_LEN..good.len() {
+            for v in [0u8, 0xff, 0x7f] {
+                let mut b = good.clone();
+                b[i] = v;
+                resum(&mut b);
+                if let Ok(d) = Dict::from_bytes(&b) {
+                    let _ = d.lookup(TableId::Cangjie3, "a");
+                    let _ = d.search(TableId::Cangjie3, "*", 5);
+                    let _ = d.continuations("日", 5);
+                    let _ = d.word_freq("月");
+                }
+            }
+        }
     }
 
     #[test]
     fn writer_validates_input() {
+        assert_eq!(write(&[(TableId::Cangjie3, vec![se("A1", "x", 1)])], &[]).unwrap_err(), FcdError::BadCode);
+        assert_eq!(write(&[(TableId::Cangjie3, vec![se("a", "", 1)])], &[]).unwrap_err(), FcdError::BadText);
         assert_eq!(
-            write(&[(TableId::Cangjie3, vec![se("A1", "x", 1)])]).unwrap_err(),
-            FcdError::BadCode
-        );
-        assert_eq!(
-            write(&[(TableId::Cangjie3, vec![se("a", "", 1)])]).unwrap_err(),
-            FcdError::BadText
-        );
-        assert_eq!(
-            write(&[(TableId::Cangjie3, vec![]), (TableId::Cangjie3, vec![])]).unwrap_err(),
+            write(&[(TableId::Cangjie3, vec![]), (TableId::Cangjie3, vec![])], &[]).unwrap_err(),
             FcdError::DuplicateTable(1)
         );
+        assert_eq!(write(&[], &[(String::new(), 1)]).unwrap_err(), FcdError::BadText);
     }
 
     #[test]
     fn dedups_same_code_and_text() {
-        let bytes = write(&[(
-            TableId::Cangjie3,
-            vec![se("a", "日", 5), se("a", "日", 1), se("a", "曰", 3)],
-        )])
+        let bytes = write(
+            &[(TableId::Cangjie3, vec![se("a", "日", 5), se("a", "日", 1), se("a", "曰", 3)])],
+            &[("日".into(), 1), ("日".into(), 5)],
+        )
         .unwrap();
         let d = Dict::from_bytes(&bytes).unwrap();
         let a: Vec<_> = d.lookup(TableId::Cangjie3, "a").iter().map(|c| (c.text, c.freq)).collect();
         assert_eq!(a, [("日", 5), ("曰", 3)]);
+        assert_eq!(d.lexicon_len(), 1);
+        assert_eq!(d.word_freq("日"), Some(5));
     }
 }

@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <functional>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -26,6 +27,10 @@ constexpr CLSID CLSID_FangCang = {
     0x12eaa442, 0xce24, 0x4757, {0x8e, 0x2a, 0x37, 0xf5, 0xaa, 0xad, 0x94, 0x81}};
 constexpr GUID GUID_AttrInput = {
     0xea18fc01, 0x082c, 0x4253, {0x92, 0x99, 0x86, 0x7f, 0xbd, 0xd1, 0x2e, 0x75}};
+constexpr GUID GUID_AttrConverted = {
+    0x90db7018, 0xfa73, 0x4266, {0x8d, 0x85, 0x6c, 0x69, 0xb6, 0x1a, 0xab, 0xe3}};
+constexpr GUID GUID_AttrTarget = {
+    0xb255fb9d, 0x3d83, 0x4f97, {0x82, 0xcd, 0x6c, 0xd6, 0xfa, 0x04, 0x53, 0x5f}};
 
 int g_failures = 0;
 
@@ -261,18 +266,25 @@ void TestComObject(DllGetClassObjectFn getClassObject, DllCanUnloadNowFn canUnlo
     if (attrProvider) {
         ComPtr<IEnumTfDisplayAttributeInfo> e;
         attrProvider->EnumDisplayAttributeInfo(&e);
-        ITfDisplayAttributeInfo* infos[2] = {};
+        ITfDisplayAttributeInfo* infos[4] = {};
         ULONG fetched = 0;
-        if (e) e->Next(2, infos, &fetched);
-        GUID g{};
-        TF_DISPLAYATTRIBUTE da{};
-        if (fetched >= 1) {
-            infos[0]->GetGUID(&g);
-            infos[0]->GetAttributeInfo(&da);
+        if (e) e->Next(4, infos, &fetched);
+        GUID g[3]{};
+        TF_DISPLAYATTRIBUTE da[3]{};
+        for (ULONG i = 0; i < fetched && i < 3; ++i) {
+            infos[i]->GetGUID(&g[i]);
+            infos[i]->GetAttributeInfo(&da[i]);
         }
-        Check(fetched == 1 && g == GUID_AttrInput && da.bAttr == TF_ATTR_INPUT &&
-                  da.lsStyle == TF_LS_SOLID,
-              "顯示屬性：一項、輸入中、實線底線");
+        Check(fetched == 3, "顯示屬性：三項");
+        Check(g[0] == GUID_AttrInput && da[0].bAttr == TF_ATTR_INPUT && da[0].lsStyle == TF_LS_DOT,
+              "顯示屬性：輸入中為虛線");
+        Check(g[1] == GUID_AttrConverted && da[1].bAttr == TF_ATTR_CONVERTED && da[1].lsStyle == TF_LS_SOLID,
+              "顯示屬性：已選的字為實線");
+        Check(g[2] == GUID_AttrTarget && da[2].bAttr == TF_ATTR_TARGET_CONVERTED && da[2].fBoldLine,
+              "顯示屬性：正在改的字為粗線");
+        ComPtr<ITfDisplayAttributeInfo> one;
+        Check(SUCCEEDED(attrProvider->GetDisplayAttributeInfo(GUID_AttrTarget, &one)) && one,
+              "以 GUID 取得顯示屬性");
         for (ULONG i = 0; i < fetched; ++i) infos[i]->Release();
     }
 
@@ -407,6 +419,36 @@ bool ReadUia(HWND hwnd, std::wstring* automationId, std::wstring* name) {
     *name = ctx.name;
     return ctx.ok;
 }
+
+// 應用程式端的唯讀 edit session，用來讀組字區的顯示屬性。
+class ReadSession final : public ITfEditSession {
+public:
+    explicit ReadSession(std::function<void(TfEditCookie)> fn) : fn_(std::move(fn)) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        *ppv = nullptr;
+        if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
+            *ppv = static_cast<ITfEditSession*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return ++ref_; }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        fn_(ec);
+        return S_OK;
+    }
+
+private:
+    ULONG ref_ = 1;
+    std::function<void(TfEditCookie)> fn_;
+};
 
 void TestTyping(DllGetClassObjectFn getClassObject) {
     SetShift(false);
@@ -551,6 +593,45 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         HWND h = FindCandidateWindow();
         return h && IsWindowVisible(h);
     };
+    // Enter 送出組字區，再以 Esc 關掉送出後的聯想詞（沒有聯想時 Esc 放行，不影響）。
+    auto commit = [&]() {
+        press(VK_RETURN);
+        press(VK_ESCAPE);
+    };
+    // 文件 [start, start+len) 每個字的顯示屬性：0 輸入中、1 已選、2 改字中、- 沒有、? 其他。
+    ComPtr<ITfCategoryMgr> catMgr;
+    CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&catMgr));
+    auto attrsAt = [&](LONG start, LONG len) {
+        std::wstring out;
+        auto* session = new ReadSession([&](TfEditCookie ec) {
+            ComPtr<ITfProperty> prop;
+            if (FAILED(context->GetProperty(GUID_PROP_ATTRIBUTE, &prop)) || !prop) return;
+            for (LONG i = start; i < start + len; ++i) {
+                ComPtr<ITfRange> r;
+                LONG moved = 0;
+                if (FAILED(context->GetStart(ec, &r)) || !r) return;
+                r->ShiftEnd(ec, i + 1, &moved, nullptr);
+                r->ShiftStart(ec, i, &moved, nullptr);
+                VARIANT v;
+                VariantInit(&v);
+                wchar_t ch = L'-';
+                GUID g{};
+                if (prop->GetValue(ec, r.Get(), &v) == S_OK && v.vt == VT_I4 && catMgr &&
+                    SUCCEEDED(catMgr->GetGUID(static_cast<TfGuidAtom>(v.lVal), &g))) {
+                    ch = g == GUID_AttrInput ? L'0'
+                         : g == GUID_AttrConverted ? L'1'
+                         : g == GUID_AttrTarget ? L'2'
+                                                : L'?';
+                }
+                VariantClear(&v);
+                out.push_back(ch);
+            }
+        });
+        HRESULT hrSession = E_FAIL;
+        context->RequestEditSession(appClientId, session, TF_ES_SYNC | TF_ES_READ, &hrSession);
+        session->Release();
+        return out;
+    };
     std::wstring expect;
 
     // ---- 組字與候選視窗 ----
@@ -559,6 +640,7 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     std::printf("       組字區：%s\n", Utf8(store->text).c_str());
     Check(store->text == L"竹手戈" && composing(), "組字區顯示字根「竹手戈」");
     Check(store->selStart == 3 && store->selEnd == 3, "游標在組字區尾端");
+    Check(attrsAt(0, 3) == L"000", "字根是「輸入中」底線");
     Check(uiSink->begins == 1, "有候選時 BeginUIElement");
     std::vector<std::wstring> c = candidates();
     Check(!c.empty() && c[0] == L"我", "候選清單首選為「我」");
@@ -574,36 +656,102 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
               "候選視窗不搶焦點、置頂、不在工作列");
     }
     Check(press(VK_SPACE) == TRUE, "空白鍵被吃掉");
+    Check(store->text == L"我" && composing(), "空白鍵把「我」放進組字區，還沒送出");
+    Check(attrsAt(0, 1) == L"1", "組字區中已選的字是「已選」底線");
+    c = candidates();
+    Check(!c.empty() && c[0] == L"們" && windowVisible(), "選字後候選窗顯示聯想詞（們…）");
+    Check(press(VK_RETURN) == TRUE, "Enter 被吃掉");
     expect += L"我";
-    Check(store->text == expect && !composing(), "空白鍵送出「我」並結束組字");
-    Check(uiSink->ends == 1 && !windowVisible(), "送字後 EndUIElement、候選視窗隱藏");
+    Check(store->text == expect && !composing(), "Enter 送出組字區");
+    Check(press(VK_ESCAPE) == TRUE, "送出後的聯想詞以 Esc 關掉");
+    Check(uiSink->ends == 1 && !windowVisible(), "關掉聯想後 EndUIElement、候選視窗隱藏");
 
-    // 重碼：su → 已、己、㔾。空白送首選，數字鍵選字。
+    // 重碼：su → 已、己、㔾。空白放首選，數字鍵選字。
     press('S'); press('U');
     c = candidates();
     Check(c.size() == 3 && c[0] == L"已" && c[1] == L"己", "su 的候選為 已、己…");
     press(VK_SPACE);
+    commit();
     press('S'); press('U');
     Check(press('2') == TRUE, "組字中數字鍵被吃掉");
+    commit();
     expect += L"已己";
     Check(store->text == expect, "數字 2 選第二個候選「己」");
 
-    // 方向鍵移動反白後空白送出；Home／End。
+    // 方向鍵移動反白後空白；Home／End。
     press('S'); press('U');
     Check(press(VK_RIGHT) == TRUE && press(VK_SPACE) == TRUE, "方向鍵移動反白");
+    commit();
     press('S'); press('U'); press(VK_END); press(VK_HOME); press(VK_DOWN); press(VK_DOWN);
     press(VK_UP); press(VK_SPACE);
+    commit();
     expect += L"己己";
     Check(store->text == expect, "右／下移到下一個、Home／End 跳到頭尾");
     Check(press('9') == FALSE, "沒在組字時數字鍵放行");
 
-    // 頂字：組字中打標點，先送反白的字再送中文標點。
+    // ---- 重碼自動挑字、簡碼打詞 ----
+    press('H'); press('B'); press('U'); press(VK_SPACE);  // 自
+    press('S'); press('U');
+    c = candidates();
+    Check(!c.empty() && c[0] == L"已", "su 單獨的首選是「已」");
+    press(VK_SPACE);
+    Check(store->text == expect + L"自己", "「自」之後的 su 自動改成「己」");
+    commit();
+    expect += L"自己";
+    for (WPARAM vk : {'L', 'L', 'Y', 'K'}) press(vk);  // 中文的詞碼
+    c = candidates();
+    Check(!c.empty() && c[0] == L"中文", "簡碼打詞：llyk 是「中文」");
+    press(VK_SPACE);
+    commit();
+    expect += L"中文";
+    Check(store->text == expect, "送出「中文」");
+
+    // ---- 組字區游標、改字 ----
+    press('H'); press('Q'); press('I'); press(VK_SPACE);  // 我
+    press('S'); press('U'); press(VK_SPACE);             // 已
+    press(VK_ESCAPE);                                    // 關聯想（組字區保留）
+    Check(store->text == expect + L"我已" && composing(), "Esc 只關聯想，組字區保留");
+    Check(press(VK_LEFT) == TRUE, "組字區中左鍵被吃掉");
+    const LONG base = static_cast<LONG>(expect.size());
+    Check(store->selStart == base + 1, "左鍵把游標移到「已」之前");
+    Check(press(VK_DOWN) == TRUE, "下鍵開啟改字清單");
+    c = candidates();
+    Check(c.size() == 3 && c[0] == L"已", "改字清單是「已」那一碼的候選");
+    Check(attrsAt(base, 2) == L"12", "正在改的字是「改字中」底線");
+    press('2');
+    Check(store->text == expect + L"我己" && composing(), "改成「己」");
+    press(VK_HOME);
+    press('L'); press(VK_SPACE);  // 在最前面插入「中」
+    press(VK_ESCAPE);
+    Check(store->text == expect + L"中我己" && store->selStart == base + 1, "在游標處插入");
+    Check(press(VK_DELETE) == TRUE && store->text == expect + L"中己", "Delete 刪游標後的字");
+    Check(press(VK_BACK) == TRUE && store->text == expect + L"己", "Backspace 刪游標前的字");
+    commit();
+    expect += L"己";
+
+    // ---- 聯想詞 ----
+    press('I'); press('R'); press(VK_SPACE);  // 台
+    c = candidates();
+    Check(c.size() >= 2 && c[0] == L"灣" && c[1] == L"北", "「台」的聯想：灣、北…");
+    Check(shifted('2') == TRUE, "Shift+2 被吃掉");
+    Check(store->text == expect + L"台北" && composing(), "Shift+2 選聯想詞「北」放進組字區");
+    commit();
+    expect += L"台北";
+    Check(store->text == expect, "送出「台北」");
+    press('I'); press('R'); press(VK_SPACE);
+    press(VK_RETURN);
+    expect += L"台";
+    Check(windowVisible() && !candidates().empty(), "送出後顯示聯想詞");
+    Check(press(VK_LEFT) == FALSE && !windowVisible(), "放行的鍵讓聯想詞消失");
+
+    // 頂字：組字中打標點，反白的字與標點都進組字區。
     press('H'); press('Q'); press('I');
     Check(press(VK_OEM_COMMA) == TRUE, "組字中標點被吃掉");
+    Check(store->text == expect + L"我，" && composing(), "標點頂字：「我」與「，」進組字區");
+    commit();
     expect += L"我，";
-    Check(store->text == expect && !composing(), "標點頂字：送出「我」再送「，」");
 
-    // 中文模式下單打標點輸出中文標點。
+    // 中文模式下單打標點輸出中文標點（組字區是空的：直接送出）。
     press(VK_OEM_PERIOD);
     shifted(VK_OEM_1);   // :
     shifted('1');        // !
@@ -617,7 +765,8 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     // 沒在組字時放行的鍵。
     Check(press(VK_SPACE) == FALSE && press(VK_BACK) == FALSE && press(VK_RETURN) == FALSE,
           "沒在組字時放行空白、退格、Enter");
-    Check(press(VK_LEFT) == FALSE && press(VK_HOME) == FALSE, "沒在組字時放行方向鍵");
+    Check(press(VK_LEFT) == FALSE && press(VK_HOME) == FALSE && press(VK_DELETE) == FALSE,
+          "沒在組字時放行方向鍵與 Delete");
     Check(shifted('A') == FALSE, "Shift+字母（大寫）放行");
 
     // Backspace 與 Esc。
@@ -667,10 +816,11 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     Check(store->text == expect && !composing(), "符號表翻頁後以數字選字");
 
     // ---- 中英切換（單按 Shift）----
+    press('H'); press('Q'); press('I'); press(VK_SPACE);
     press('A');
     Check(tapShift(), "單按 Shift 的放開被吃掉");
-    expect += L"a";
-    Check(store->text == expect && !composing(), "切到英文時，打到一半的碼當英文送出");
+    expect += L"我a";
+    Check(store->text == expect && !composing(), "切到英文時，組字區的字與打到一半的碼（當英文）送出");
     Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == 0,
           "英文模式 conversion compartment = 0");
     Check(press('A') == FALSE && press(VK_OEM_COMMA) == FALSE, "英文模式放行字母與標點");
@@ -710,9 +860,12 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
           "應用程式把 conversion 設成英文後放行字母");
     writeCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, kNative);
     Check(press('A') == TRUE, "設回中文後攔字母");
+    press(VK_ESCAPE);
+    press('H'); press('Q'); press('I'); press(VK_SPACE); press('A');
+    expect += L"我";
     Check(writeCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 0) && !composing() &&
               store->text == expect,
-          "關閉輸入法（OPENCLOSE = 0）時放棄組字");
+          "關閉輸入法（OPENCLOSE = 0）時送出已選的字、丟掉打到一半的碼");
     Check(press('A') == FALSE, "輸入法關閉時放行所有鍵");
     writeCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
 
@@ -732,8 +885,9 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     }
     Check(list && pages == 1 && sel == 1, "UILess：SetSelection 移動反白");
     Check(list && SUCCEEDED(list->Finalize()), "UILess：Finalize");
+    Check(store->text == expect + L"己" && composing(), "Finalize 把反白的「己」放進組字區");
+    commit();
     expect += L"己";
-    Check(store->text == expect && !composing(), "Finalize 送出反白的「己」");
     press('S'); press('U');
     list = candidateList();
     Check(list && SUCCEEDED(list->Abort()) && store->text == expect && !composing(),
@@ -741,17 +895,27 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     list.Reset();
     uiSink->showUi = TRUE;
 
-    // ---- 焦點與停用 ----
-    press('A');
+    // ---- 應用程式結束組字、焦點切換、停用：已選的字留下，字根去掉 ----
+    press('H'); press('Q'); press('I'); press(VK_SPACE); press('A');
+    ComPtr<ITfContextOwnerCompositionServices> owner;
+    context.As(&owner);
+    Check(owner && SUCCEEDED(owner->TerminateComposition(nullptr)), "應用程式結束組字");
+    expect += L"我";
+    Check(store->text == expect && !composing(), "應用程式結束組字時保留已選的字");
+    Check(press(VK_SPACE) == FALSE, "結束組字後引擎已重設");
+
+    press('H'); press('Q'); press('I'); press(VK_SPACE); press('A');
     ComPtr<ITfThreadMgrEventSink> tmSink;
     tip.As(&tmSink);
     tmSink->OnSetFocus(nullptr, docMgr.Get());
-    Check(store->text == expect && !composing() && !windowVisible(), "焦點切換時清掉組字區與候選");
+    expect += L"我";
+    Check(store->text == expect && !composing() && !windowVisible(), "焦點切換時送出已選的字、清掉候選");
     Check(press(VK_SPACE) == FALSE, "焦點切換後引擎已重設");
 
-    press('A');
+    press('H'); press('Q'); press('I'); press(VK_SPACE); press('A');
     Check(SUCCEEDED(tip->Deactivate()), "Deactivate");
-    Check(store->text == expect && !composing(), "停用時清掉組字區");
+    expect += L"我";
+    Check(store->text == expect && !composing(), "停用時送出已選的字");
     Check(uiSink->begins == uiSink->ends, "每個 BeginUIElement 都有 EndUIElement");
     std::printf("       最後文件：%s\n", Utf8(store->text).c_str());
 

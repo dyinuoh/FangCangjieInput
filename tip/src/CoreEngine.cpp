@@ -23,6 +23,11 @@ std::wstring ModuleDirectory() {
     return slash == std::wstring::npos ? std::wstring() : s.substr(0, slash + 1);
 }
 
+// 詞庫以唯讀記憶體對映載入、不複製：各行程對映同一個檔案時共用實體記憶體。
+// 對映一直保留到 DLL 卸載（ReleaseSharedDict）。
+HANDLE g_dictMapping = nullptr;
+const void* g_dictView = nullptr;
+
 FcDict* LoadDictFromFile(const std::wstring& file) {
     HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -37,16 +42,40 @@ FcDict* LoadDictFromFile(const std::wstring& file) {
         if (map) {
             const void* view = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
             if (view) {
-                dict = fc_dict_open(static_cast<const uint8_t*>(view),
-                                    static_cast<size_t>(size.QuadPart));
-                UnmapViewOfFile(view);
+                dict = fc_dict_open_static(static_cast<const uint8_t*>(view),
+                                           static_cast<size_t>(size.QuadPart));
             }
-            CloseHandle(map);
+            if (dict) {
+                g_dictMapping = map;
+                g_dictView = view;
+            } else {
+                if (view) UnmapViewOfFile(view);
+                CloseHandle(map);
+            }
         }
     }
     CloseHandle(h);
     if (!dict) LogF(L"詞庫 %s 無效或損毀", file.c_str());
     return dict;
+}
+
+// 使用者選項：HKCU\Software\FangCang 下的 DWORD 值（沒有設定就用預設值）。
+void ApplyUserOptions(FcEngine* e) {
+    static const struct {
+        const wchar_t* name;
+        uint32_t option;
+    } kOptions[] = {
+        {L"Preedit", FC_OPT_PREEDIT},
+        {L"Association", FC_OPT_ASSOCIATION},
+        {L"WordRule", FC_OPT_WORD_RULE},
+        {L"CharFirst", FC_OPT_CHAR_FIRST},
+    };
+    for (const auto& o : kOptions) {
+        DWORD v = 0, size = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FangCang", o.name, RRF_RT_REG_DWORD, nullptr, &v,
+                         &size) == ERROR_SUCCESS)
+            fc_engine_set_option(e, o.option, v);
+    }
 }
 
 BOOL CALLBACK InitDict(PINIT_ONCE, PVOID, PVOID*) {
@@ -78,6 +107,7 @@ std::unique_ptr<CoreEngine> CoreEngine::Create() noexcept {
     if (!g_dict) return nullptr;
     FcEngine* e = fc_engine_new(g_dict);
     if (!e) return nullptr;
+    ApplyUserOptions(e);
     std::unique_ptr<CoreEngine> p(new (std::nothrow) CoreEngine(e));
     if (!p) fc_engine_free(e);
     return p;
@@ -96,6 +126,22 @@ bool CoreEngine::ProcessKey(const FcKey& key) noexcept {
 bool CoreEngine::IsComposing() const noexcept { return fc_engine_is_composing(engine_) != 0; }
 
 void CoreEngine::Reset() noexcept { fc_engine_reset(engine_); }
+
+void CoreEngine::Flush() noexcept { fc_engine_flush(engine_); }
+
+bool CoreEngine::IsAssociation() const noexcept { return fc_engine_is_association(engine_) != 0; }
+
+PreeditState CoreEngine::PreeditDetail() const {
+    PreeditState p;
+    p.text = Preedit();
+    p.caret = fc_engine_preedit_caret(engine_);
+    size_t n = fc_engine_preedit_attrs(engine_, nullptr, 0);
+    p.attrs.resize(n);
+    if (n) n = fc_engine_preedit_attrs(engine_, p.attrs.data(), n);
+    p.attrs.resize(n < p.attrs.size() ? n : p.attrs.size());
+    if (p.caret > p.text.size()) p.caret = p.text.size();
+    return p;
+}
 
 uint32_t CoreEngine::Mode() const noexcept { return fc_engine_get_mode(engine_); }
 
@@ -139,9 +185,18 @@ bool CoreEngine::SetHighlight(size_t index) noexcept {
 }
 
 void CoreEngine::ReleaseSharedDict() noexcept {
+    // 引擎持有詞庫的參考；這裡只在所有文字服務都釋放後（DLL 卸載）才會被呼叫。
     if (g_dict) {
         fc_dict_release(g_dict);
         g_dict = nullptr;
+    }
+    if (g_dictView) {
+        UnmapViewOfFile(g_dictView);
+        g_dictView = nullptr;
+    }
+    if (g_dictMapping) {
+        CloseHandle(g_dictMapping);
+        g_dictMapping = nullptr;
     }
 }
 
@@ -216,6 +271,7 @@ bool TranslateVirtualKey(WPARAM vk, FcKey* out) noexcept {
         case VK_NEXT: k.kind = FC_KEY_PAGEDOWN; break;
         case VK_HOME: k.kind = FC_KEY_HOME; break;
         case VK_END: k.kind = FC_KEY_END; break;
+        case VK_DELETE: k.kind = FC_KEY_DELETE; break;
         // 修飾鍵與系統鍵本身永遠不攔。
         case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
         case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:

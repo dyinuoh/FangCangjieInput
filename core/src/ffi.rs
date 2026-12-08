@@ -11,11 +11,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::engine::{Engine, Key, KeyInput, Mode, PAGE_SIZE};
+use crate::engine::{Engine, Key, KeyInput, Mode, Options, PAGE_SIZE};
+use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 2;
+pub const FC_ABI_VERSION: u32 = 3;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -31,6 +32,7 @@ pub const FC_KEY_PAGEUP: u32 = 11;
 pub const FC_KEY_PAGEDOWN: u32 = 12;
 pub const FC_KEY_HOME: u32 = 13;
 pub const FC_KEY_END: u32 = 14;
+pub const FC_KEY_DELETE: u32 = 15;
 
 pub const FC_MOD_SHIFT: u32 = 1;
 pub const FC_MOD_CTRL: u32 = 2;
@@ -38,6 +40,13 @@ pub const FC_MOD_ALT: u32 = 4;
 
 pub const FC_MODE_CHINESE: u32 = 1;
 pub const FC_MODE_FULLWIDTH: u32 = 2;
+
+/// fc_engine_set_option 的選項代號。
+pub const FC_OPT_PREEDIT: u32 = 1;
+pub const FC_OPT_ASSOCIATION: u32 = 2;
+/// 1 = 首尾四碼、2 = RIME 五碼構詞。
+pub const FC_OPT_WORD_RULE: u32 = 3;
+pub const FC_OPT_CHAR_FIRST: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +103,7 @@ fn to_key_input(k: &FcKey) -> KeyInput {
         FC_KEY_PAGEDOWN => Key::PageDown,
         FC_KEY_HOME => Key::Home,
         FC_KEY_END => Key::End,
+        FC_KEY_DELETE => Key::Delete,
         _ => Key::Other,
     };
     KeyInput {
@@ -131,6 +141,26 @@ pub unsafe extern "C" fn fc_dict_open(data: *const u8, len: usize) -> *mut FcDic
         }
         let bytes = std::slice::from_raw_parts(data, len);
         match Dict::from_bytes(bytes) {
+            Ok(d) => Box::into_raw(Box::new(FcDict(Arc::new(d)))),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// 從記憶體載入 system.fcd，不複製：直接查詢呼叫端的記憶體（例如記憶體對映的檔案），
+/// 讓各行程共用同一份實體記憶體。失敗回傳 NULL。
+///
+/// # Safety
+/// `data` 須指向至少 `len` 個可讀位元組，且在這個詞庫與所有以它建立的引擎都釋放之前，
+/// 這塊記憶體必須保持有效、內容不變。
+#[no_mangle]
+pub unsafe extern "C" fn fc_dict_open_static(data: *const u8, len: usize) -> *mut FcDict {
+    guard(std::ptr::null_mut(), || {
+        if data.is_null() {
+            return std::ptr::null_mut();
+        }
+        let bytes: &'static [u8] = std::slice::from_raw_parts(data, len);
+        match Dict::from_static(bytes) {
             Ok(d) => Box::into_raw(Box::new(FcDict(Arc::new(d)))),
             Err(_) => std::ptr::null_mut(),
         }
@@ -213,6 +243,33 @@ pub unsafe extern "C" fn fc_engine_set_mode(engine: *mut FcEngine, mode: u32) {
     })
 }
 
+/// 設定選項（FC_OPT_*）。成功回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32, value: u32) -> i32 {
+    guard(0, || {
+        let Some(e) = engine.as_mut() else { return 0 };
+        let mut o: Options = e.0.options();
+        match option {
+            FC_OPT_PREEDIT => o.preedit = value != 0,
+            FC_OPT_ASSOCIATION => o.association = value != 0,
+            FC_OPT_WORD_RULE => {
+                o.word_rule = match value {
+                    1 => Rule::FirstLast4,
+                    2 => Rule::Rime5,
+                    _ => return 0,
+                }
+            }
+            FC_OPT_CHAR_FIRST => o.char_first = value != 0,
+            _ => return 0,
+        }
+        e.0.set_options(o);
+        1
+    })
+}
+
 /// 是否要吃這個鍵（不改變狀態）。1 = 吃。
 ///
 /// # Safety
@@ -255,7 +312,55 @@ pub unsafe extern "C" fn fc_engine_is_composing(engine: *const FcEngine) -> i32 
     guard(0, || engine.as_ref().map_or(0, |e| e.0.is_composing() as i32))
 }
 
-/// 組字區文字（字根）。
+/// 送出組字區已選好的字（不含打到一半的碼），其餘清掉。之後以 fc_engine_commit 讀取。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_flush(engine: *mut FcEngine) {
+    guard((), || {
+        if let Some(e) = engine.as_mut() {
+            e.0.flush();
+        }
+    })
+}
+
+/// 組字區中游標的位置（UTF-16 單位）。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_preedit_caret(engine: *const FcEngine) -> usize {
+    guard(0, || engine.as_ref().map_or(0, |e| e.0.preedit_caret()))
+}
+
+/// 組字區每個 UTF-16 單位的顯示屬性（0 = 輸入中、1 = 已選的字、2 = 正在改的字）。
+/// 回傳完整長度，最多寫入 cap 個。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL；`buf` 須可寫 `cap` 個位元組，或為 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_preedit_attrs(engine: *const FcEngine, buf: *mut u8, cap: usize) -> usize {
+    guard(0, || {
+        let Some(e) = engine.as_ref() else { return 0 };
+        let v = e.0.preedit_attrs();
+        if !buf.is_null() && cap > 0 {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len().min(cap));
+        }
+        v.len()
+    })
+}
+
+/// 目前的候選是聯想詞（以 Shift+數字選取）時回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_is_association(engine: *const FcEngine) -> i32 {
+    guard(0, || engine.as_ref().map_or(0, |e| e.0.is_association() as i32))
+}
+
+/// 組字區文字（已選的字與游標處的字根）。
 ///
 /// # Safety
 /// `engine` 須為有效指標或 NULL；`buf` 須可寫 `cap` 個 u16，或為 NULL。
@@ -380,10 +485,10 @@ mod tests {
 
     #[test]
     fn full_flow_through_c_abi() {
-        let bytes = write(&[(
-            TableId::Cangjie3,
-            vec![se("hqi", "我", 9), se("a", "日", 9), se("su", "已", 9), se("su", "己", 5)],
-        )])
+        let bytes = write(
+            &[(TableId::Cangjie3, vec![se("hqi", "我", 9), se("a", "日", 9), se("su", "已", 9), se("su", "己", 5)])],
+            &[("我".into(), 9), ("我們".into(), 5)],
+        )
         .unwrap();
         unsafe {
             assert_eq!(fc_abi_version(), FC_ABI_VERSION);
@@ -393,6 +498,11 @@ mod tests {
             assert!(!e.is_null());
             // 引擎持有自己的參考，先釋放詞庫也沒關係。
             fc_dict_release(d);
+            // 這段測試 M1 的打法：選字即送出、沒有聯想。
+            assert_eq!(fc_engine_set_option(e, FC_OPT_PREEDIT, 0), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_ASSOCIATION, 0), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_WORD_RULE, 9), 0);
+            assert_eq!(fc_engine_set_option(e, 99, 1), 0);
 
             assert_eq!(fc_engine_get_mode(e), FC_MODE_CHINESE);
             for c in ['h', 'q', 'i'] {
@@ -449,7 +559,37 @@ mod tests {
 
             assert_eq!(fc_engine_set_table(e, 2), 0);
             assert_eq!(fc_engine_set_table(e, 1), 1);
+
+            // 組字區與聯想。
+            fc_engine_set_option(e, FC_OPT_PREEDIT, 1);
+            fc_engine_set_option(e, FC_OPT_ASSOCIATION, 1);
+            for k in [key(FC_KEY_CHAR, 'h', 0), key(FC_KEY_CHAR, 'q', 0), key(FC_KEY_CHAR, 'i', 0), key(FC_KEY_SPACE, '\0', 0)] {
+                fc_engine_process_key(e, &k);
+            }
+            assert_eq!(fc_engine_commit(e, std::ptr::null_mut(), 0), 0);
+            assert_eq!(fc_engine_is_association(e), 1);
+            assert_eq!(read(|b, c| fc_engine_candidate(e, 0, b, c)), "們");
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'a', 0));
+            assert_eq!(fc_engine_is_association(e), 0);
+            assert_eq!(read(|b, c| fc_engine_preedit(e, b, c)), "我日");
+            assert_eq!(fc_engine_preedit_caret(e), 2);
+            let mut attrs = [9u8; 4];
+            assert_eq!(fc_engine_preedit_attrs(e, attrs.as_mut_ptr(), attrs.len()), 2);
+            assert_eq!(attrs[..2], [1, 0]);
+            fc_engine_flush(e);
+            assert_eq!(read(|b, c| fc_engine_commit(e, b, c)), "我");
+            fc_engine_clear_commit(e);
+            assert_eq!(fc_engine_is_composing(e), 0);
             fc_engine_free(e);
+
+            // 不複製的載入。
+            let d = fc_dict_open_static(bytes.as_ptr(), bytes.len());
+            assert!(!d.is_null());
+            let e = fc_engine_new(d);
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'a', 0));
+            assert_eq!(page(e).total, 1);
+            fc_engine_free(e);
+            fc_dict_release(d);
         }
     }
 
@@ -475,6 +615,12 @@ mod tests {
             assert_eq!(fc_engine_select_candidate(std::ptr::null_mut(), 0), 0);
             assert_eq!(fc_engine_get_mode(std::ptr::null()), 0);
             assert_eq!(fc_engine_set_table(std::ptr::null_mut(), 1), 0);
+            assert!(fc_dict_open_static(std::ptr::null(), 0).is_null());
+            assert_eq!(fc_engine_set_option(std::ptr::null_mut(), FC_OPT_PREEDIT, 1), 0);
+            fc_engine_flush(std::ptr::null_mut());
+            assert_eq!(fc_engine_preedit_caret(std::ptr::null()), 0);
+            assert_eq!(fc_engine_preedit_attrs(std::ptr::null(), std::ptr::null_mut(), 0), 0);
+            assert_eq!(fc_engine_is_association(std::ptr::null()), 0);
             // 非可列印 ASCII 的字元當作 Other。
             assert!(matches!(to_key_input(&key(FC_KEY_CHAR, ' ', 0)).key, Key::Other));
             assert!(matches!(to_key_input(&key(FC_KEY_CHAR, '我', 0)).key, Key::Other));

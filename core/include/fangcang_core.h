@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 2u
+#define FC_ABI_VERSION 3u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -32,6 +32,7 @@ extern "C" {
 #define FC_KEY_PAGEDOWN  12u
 #define FC_KEY_HOME      13u
 #define FC_KEY_END       14u
+#define FC_KEY_DELETE    15u
 
 #define FC_MOD_SHIFT 1u
 #define FC_MOD_CTRL  2u
@@ -39,6 +40,17 @@ extern "C" {
 
 #define FC_MODE_CHINESE   1u
 #define FC_MODE_FULLWIDTH 2u
+
+/* fc_engine_set_option 的選項 */
+#define FC_OPT_PREEDIT     1u  /* 組字區：1 = 開（預設）、0 = 選字即送出 */
+#define FC_OPT_ASSOCIATION 2u  /* 聯想詞：1 = 開（預設） */
+#define FC_OPT_WORD_RULE   3u  /* 構詞規則：1 = 首尾四碼（預設）、2 = RIME 五碼構詞 */
+#define FC_OPT_CHAR_FIRST  4u  /* 單字全碼優先：1 = 開（預設） */
+
+/* fc_engine_preedit_attrs 的值 */
+#define FC_ATTR_INPUT     0u  /* 正在打的字根 */
+#define FC_ATTR_CONVERTED 1u  /* 已放入組字區的字 */
+#define FC_ATTR_TARGET    2u  /* 正在改的字 */
 
 #define FC_TABLE_CANGJIE3 1u
 #define FC_TABLE_CANGJIE5 2u
@@ -64,6 +76,9 @@ uint32_t fc_abi_version(void);
 
 /* 從記憶體載入 system.fcd（內部複製一份）；失敗回傳 NULL。 */
 FcDict *fc_dict_open(const uint8_t *data, size_t len);
+/* 同上，但不複製：直接查詢 data（例如記憶體對映的檔案），各行程共用實體記憶體。
+ * data 必須在詞庫與所有以它建立的引擎都釋放之前保持有效、內容不變。 */
+FcDict *fc_dict_open_static(const uint8_t *data, size_t len);
 /* 釋放詞庫控制代碼；已建立的引擎仍可使用。 */
 void fc_dict_release(FcDict *dict);
 
@@ -72,20 +87,30 @@ void fc_engine_free(FcEngine *engine);
 /* 切換主碼表（FC_TABLE_*）；成功回傳 1。 */
 int32_t fc_engine_set_table(FcEngine *engine, uint32_t table);
 
-/* 模式（FC_MODE_* 的組合）。從中文切到英文時，打到一半的碼會放進待送出文字。 */
+/* 設定選項（FC_OPT_*）；成功回傳 1。 */
+int32_t fc_engine_set_option(FcEngine *engine, uint32_t option, uint32_t value);
+
+/* 模式（FC_MODE_* 的組合）。從中文切到英文時，組字區的字與打到一半的碼放進待送出文字。 */
 uint32_t fc_engine_get_mode(const FcEngine *engine);
 void fc_engine_set_mode(FcEngine *engine, uint32_t mode);
 
 /* 是否要吃這個鍵，不改變狀態（OnTestKeyDown 用）。1 = 吃。 */
 int32_t fc_engine_test_key(const FcEngine *engine, const FcKey *key);
-/* 處理按鍵（OnKeyDown 用）。1 = 吃。 */
+/* 處理按鍵（OnKeyDown 用）。1 = 吃。放行的鍵也可能讓聯想詞消失。 */
 int32_t fc_engine_process_key(FcEngine *engine, const FcKey *key);
+/* 清掉一切，不送出。 */
 void fc_engine_reset(FcEngine *engine);
-/* 正在組字或開著符號選單。 */
+/* 把組字區已選好的字放進待送出文字（丟掉打到一半的碼），其餘清掉。 */
+void fc_engine_flush(FcEngine *engine);
+/* 組字區有內容（已選的字、打到一半的碼或符號選單）。 */
 int32_t fc_engine_is_composing(const FcEngine *engine);
 
-/* 組字區文字（字根）。 */
+/* 組字區文字（已選的字與游標處的字根）。 */
 size_t fc_engine_preedit(const FcEngine *engine, uint16_t *buf, size_t cap);
+/* 組字區游標位置（UTF-16 單位）。 */
+size_t fc_engine_preedit_caret(const FcEngine *engine);
+/* 組字區每個 UTF-16 單位的顯示屬性（FC_ATTR_*）；回傳完整長度，最多寫 cap 個。 */
+size_t fc_engine_preedit_attrs(const FcEngine *engine, uint8_t *buf, size_t cap);
 /* 待送出的文字；讀完後呼叫 fc_engine_clear_commit。 */
 size_t fc_engine_commit(const FcEngine *engine, uint16_t *buf, size_t cap);
 void fc_engine_clear_commit(FcEngine *engine);
@@ -93,9 +118,11 @@ void fc_engine_clear_commit(FcEngine *engine);
 /* 候選清單。index 為絕對位置。 */
 void fc_engine_page_info(const FcEngine *engine, FcPageInfo *out);
 size_t fc_engine_candidate(const FcEngine *engine, size_t index, uint16_t *buf, size_t cap);
-/* 候選的倉頡字根提示；符號沒有提示。 */
+/* 目前的候選是聯想詞（以 Shift+數字選取）時回傳 1。 */
+int32_t fc_engine_is_association(const FcEngine *engine);
+/* 候選的提示：倉頡字根；聯想詞為選取方式；符號沒有提示。 */
 size_t fc_engine_candidate_comment(const FcEngine *engine, size_t index, uint16_t *buf, size_t cap);
-/* 送出第 index 個候選；成功回傳 1。 */
+/* 選第 index 個候選（放入組字區或送出）；成功回傳 1。 */
 int32_t fc_engine_select_candidate(FcEngine *engine, size_t index);
 /* 把反白移到第 index 個候選；成功回傳 1。 */
 int32_t fc_engine_set_highlight(FcEngine *engine, size_t index);

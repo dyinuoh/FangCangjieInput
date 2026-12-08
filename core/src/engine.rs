@@ -1,24 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 組字狀態機（M1：候選清單、選字、萬用字元、中英與全半形、標點）。
+//! 組字狀態機。
 //!
-//! 中文模式：
-//! - a–z 進入組字（最多 5 碼），組字中可加 `*`、`?` 萬用字元；組字區顯示字根。
-//! - 有候選時：數字 1–9 選本頁的字；空白送出反白的字；方向鍵移動反白；
-//!   PageUp／PageDown、`-`／`=` 換頁；Home／End 到第一個或最後一個。
-//! - 組字中按標點或其他可列印字元：先送出反白的字，再輸出那個字元（頂字）。
-//! - Backspace 刪一碼、Esc 清空、Enter 把打到的碼當英文送出。
-//! - 沒在組字時：標點輸出中文標點；`` ` `` 開啟符號選單；
-//!   全形模式下數字、大寫字母、空白輸出全形，半形模式下放行。
+//! M2：組字區（preedit）、重碼自動挑字、簡碼打詞、聯想詞。詳細規則見
+//! docs/design/選詞系統設計-v0.1.md。
 //!
-//! 英文模式：全形模式下可列印字元輸出全形，其餘全部放行。
-//! Shift+空白在任何模式切換全半形；Ctrl、Alt 組合鍵一律放行。
+//! 中文模式、組字區開啟（預設）：
+//! - a–z 輸入倉頡碼（最多 5 碼，可含 `*`、`?` 萬用字元），組字區在游標處顯示字根。
+//! - 候選分三層：單字全碼、詞碼完全符合（簡碼打詞）、三碼以上的前綴補全（最多 3 個）。
+//! - 空白放入反白的候選、數字鍵放入本頁第幾個；放入的字先留在組字區（底線），
+//!   引擎每放一個字就重新挑選附近的重碼字（例如「自」之後的 su 自動改成「己」）。
+//!   手動選的字（數字鍵、移動反白後空白、改字）鎖定，不再自動改。
+//! - 沒在打碼時：←→ 移動組字區游標、↓ 開啟游標所在字的候選改字、
+//!   Backspace／Delete 刪游標前／後的字、Enter 送出全部、Esc 清空。
+//! - 標點也進組字區，但會切斷詞（不跨標點挑字）。組字區超過 20 字時，最前面的字自動送出。
+//! - 放入字或送出後，候選窗列出聯想詞，以 Shift+數字選取；按其他鍵聯想自動消失。
+//!
+//! 組字區關閉時，選字即送出（M1 的打法），聯想詞照常顯示。
+//!
+//! 其他規則同 M1：沒在組字時標點輸出中文標點、`` ` `` 開啟符號選單；
+//! Shift+空白切換全半形；Ctrl、Alt 組合鍵一律放行；英文模式全部放行（全形時輸出全形）。
 //! 中英切換（單按 Shift）由文字服務偵測，呼叫 [`Engine::set_mode`]。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::fcd::{Dict, TableId};
 use crate::punct;
 use crate::radicals;
+use crate::wordcode::Rule;
 
 /// 倉頡碼（含萬用字元）的最大長度。
 pub const MAX_INPUT_LEN: usize = 5;
@@ -26,6 +35,25 @@ pub const MAX_INPUT_LEN: usize = 5;
 pub const PAGE_SIZE: usize = 9;
 /// 萬用字元查詢最多列出幾個字。
 pub const MAX_WILDCARD_RESULTS: usize = 450;
+/// 組字區最多幾個字，超過時最前面的字自動送出。
+pub const MAX_PREEDIT_CHARS: usize = 20;
+/// 前綴補全最多列幾個詞。
+const MAX_COMPLETIONS: usize = 3;
+/// 自動挑字時每段最多考慮幾個候選。
+const MAX_OPTIONS: usize = 6;
+/// 自動挑字只調整插入點往前幾段。
+const ADJUST_WINDOW: usize = 4;
+/// 一個詞最多跨幾段。
+const MAX_GROUP: usize = 4;
+/// 聯想詞最多幾個。
+const MAX_ASSOC: usize = 9;
+/// 自動挑字時，單獨成段的候選每往後一名扣的分數（讓首選在沒有詞可組時維持首選）。
+const RANK_PENALTY: f64 = 1.0;
+
+/// 組字區每個 UTF-16 單位的顯示屬性。
+pub const ATTR_INPUT: u8 = 0;
+pub const ATTR_CONVERTED: u8 = 1;
+pub const ATTR_TARGET: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -33,6 +61,7 @@ pub enum Key {
     Char(char),
     Space,
     Backspace,
+    Delete,
     Escape,
     Enter,
     Up,
@@ -43,7 +72,7 @@ pub enum Key {
     PageDown,
     Home,
     End,
-    /// 其他任何鍵（Tab、Delete、F 鍵…）。
+    /// 其他任何鍵（Tab、F 鍵…）。
     Other,
 }
 
@@ -62,6 +91,10 @@ impl KeyInput {
     pub fn ch(c: char) -> Self {
         Self::plain(Key::Char(c))
     }
+    /// Shift 加上一個字元鍵（例如 Shift+1 是 `!`）。
+    pub fn shifted(c: char) -> Self {
+        KeyInput { key: Key::Char(c), shift: true, ctrl: false, alt: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,21 +109,80 @@ impl Default for Mode {
     }
 }
 
+/// 使用者可調的選項。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// 組字區：選字先留在組字區，Enter 才送出。關閉時選字即送出。
+    pub preedit: bool,
+    /// 選字、送出後顯示聯想詞。
+    pub association: bool,
+    /// 簡碼打詞的構詞規則。
+    pub word_rule: Rule,
+    /// 單字全碼優先：完整單字碼的字排在詞之前。
+    pub char_first: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { preedit: true, association: true, word_rule: Rule::FirstLast4, char_first: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateKind {
+    /// 單字全碼。
+    Char,
+    /// 詞碼完全符合的詞。
+    Word,
+    /// 詞碼以輸入開頭的詞（前綴補全）。
+    Completion,
+    /// 符號選單。
+    Symbol,
+    /// 聯想詞。
+    Association,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateItem {
     pub text: String,
-    /// 這個字的倉頡碼；符號選單的項目為空字串。
+    /// 打出這個字（詞）的碼；符號與聯想為空字串。
     pub code: String,
+    pub kind: CandidateKind,
+    pub freq: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
-    /// 沒有開啟任何清單（可能正在組字，但目前的碼沒有對應的字）。
+    /// 沒有開啟任何清單。
     Closed,
-    /// 目前倉頡碼的候選字。
+    /// 目前倉頡碼的候選。
     Code,
     /// 符號選單。
     Symbols,
+    /// 改組字區第 n 段的字。
+    Segment(usize),
+    /// 聯想詞。
+    Assoc,
+}
+
+/// 組字區的一段：一次選字放入的字或詞，或一個標點。
+#[derive(Clone, Debug)]
+struct Segment {
+    text: String,
+    /// 打出這段的碼；標點、符號、聯想為空。
+    code: String,
+    /// 自動挑字可選的字詞（文字、頻率），依候選順序；只有一個時不參與挑字。
+    options: Vec<(String, u32)>,
+    /// 使用者手動選的，不再自動改。
+    locked: bool,
+    /// 標點：切斷詞，挑字不跨過它。
+    breaker: bool,
+}
+
+impl Segment {
+    fn fixed(text: String, breaker: bool) -> Self {
+        Segment { options: vec![(text.clone(), 0)], text, code: String::new(), locked: true, breaker }
+    }
 }
 
 /// 一個按鍵造成的動作。先決定、再執行，讓 test_key 不必改變狀態。
@@ -101,31 +193,68 @@ enum Action {
     ToggleFullWidth,
     AppendCode(char),
     PopCode,
+    ClearCode,
     ClearAll,
+    /// 把打到一半的碼當英文放入，並送出全部。
     CommitRawCode,
-    /// 送出第 n 個候選（絕對位置），之後再輸出可選的文字。
-    CommitCandidate(usize, Option<String>),
-    /// 直接輸出文字（標點、全形字元）。
+    CommitAll,
+    /// 選第 n 個候選（絕對位置）；是否算手動選；之後再放入的標點。
+    Choose(usize, bool, Option<String>),
+    /// 輸出文字（標點、全形字元）：有組字區時放進組字區，否則直接送出。
     Output(String),
     MoveHighlight(isize),
     MovePage(isize),
     HighlightTo(usize),
     OpenSymbols,
+    ClosePanel,
+    CursorMove(isize),
+    CursorTo(usize),
+    DeleteBefore,
+    DeleteAfter,
+    EditSegment,
+    PickAssoc(usize),
 }
 
 pub struct Engine {
     dict: Arc<Dict>,
     table: TableId,
     mode: Mode,
+    opts: Options,
     code: String,
+    segments: Vec<Segment>,
+    /// 組字區游標：插入點在第幾段之前。
+    cursor: usize,
     candidates: Vec<CandidateItem>,
     highlight: usize,
     panel: Panel,
     commit: String,
+    /// 最後送出的中文（最多兩字），組字區空的時候拿來找聯想詞。
+    last_commit: String,
 }
 
 fn is_wildcard(c: char) -> bool {
     c == '*' || c == '?'
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+}
+
+/// Shift+數字列的字元（美式鍵盤）對應第幾個聯想詞。
+fn assoc_index(k: &KeyInput) -> Option<usize> {
+    if !k.shift {
+        return None;
+    }
+    match k.key {
+        Key::Char(c) => "!@#$%^&*(".chars().position(|x| x == c),
+        _ => None,
+    }
+}
+
+/// 一段文字最後的連續漢字，最多 n 個。
+fn han_tail(s: &str, n: usize) -> String {
+    let tail: Vec<char> = s.chars().rev().take_while(|&c| is_han(c)).take(n).collect();
+    tail.into_iter().rev().collect()
 }
 
 impl Engine {
@@ -139,11 +268,15 @@ impl Engine {
             dict,
             table,
             mode: Mode::default(),
+            opts: Options::default(),
             code: String::new(),
+            segments: Vec::new(),
+            cursor: 0,
             candidates: Vec::new(),
             highlight: 0,
             panel: Panel::Closed,
             commit: String::new(),
+            last_commit: String::new(),
         }
     }
 
@@ -153,7 +286,7 @@ impl Engine {
 
     /// 切換主碼表；詞庫沒有這套碼表時回傳 false 並維持原設定。
     pub fn set_table(&mut self, table: TableId) -> bool {
-        if !self.dict.has_table(table) {
+        if !matches!(table, TableId::Cangjie3 | TableId::Cangjie5) || !self.dict.has_table(table) {
             return false;
         }
         self.table = table;
@@ -161,25 +294,52 @@ impl Engine {
         true
     }
 
+    pub fn options(&self) -> Options {
+        self.opts
+    }
+
+    /// 改選項。關掉組字區時，組字區裡的字立即送出。
+    pub fn set_options(&mut self, opts: Options) {
+        self.opts = opts;
+        if !opts.association && self.panel == Panel::Assoc {
+            self.close_panel();
+        }
+        if self.panel == Panel::Code {
+            self.refresh_candidates();
+        }
+        self.finish();
+    }
+
+    /// 詞碼表：依主碼表與構詞規則。
+    fn words_table(&self) -> TableId {
+        match (self.table, self.opts.word_rule) {
+            (TableId::Cangjie5, Rule::FirstLast4) => TableId::Words5R1,
+            (TableId::Cangjie5, Rule::Rime5) => TableId::Words5R2,
+            (_, Rule::FirstLast4) => TableId::Words3R1,
+            (_, Rule::Rime5) => TableId::Words3R2,
+        }
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    /// 設定中英與全半形。切到英文時，打到一半的碼當英文送出。
+    /// 設定中英與全半形。切到英文時，組字區的字與打到一半的碼（當英文）送出。
     pub fn set_mode(&mut self, mode: Mode) {
         if self.mode.chinese && !mode.chinese {
             if !self.code.is_empty() {
                 let raw = std::mem::take(&mut self.code);
-                self.commit.push_str(&raw);
+                self.insert(Segment::fixed(raw, true));
             }
+            self.commit_segments();
             self.close_panel();
         }
         self.mode = mode;
     }
 
-    /// 正在組字或開著符號選單（文字服務據此決定是否維持組字區）。
+    /// 組字區有內容（打到一半的碼、放入的字、或開著符號選單）。
     pub fn is_composing(&self) -> bool {
-        !self.code.is_empty() || self.panel == Panel::Symbols
+        !self.code.is_empty() || !self.segments.is_empty() || self.panel == Panel::Symbols
     }
 
     /// 目前輸入的倉頡碼（ASCII 小寫與萬用字元）。
@@ -187,13 +347,46 @@ impl Engine {
         &self.code
     }
 
-    /// 組字區要顯示的文字：字根；符號選單開啟時為「符」。
-    pub fn preedit(&self) -> String {
-        if self.panel == Panel::Symbols {
+    /// 游標處正在打的部分：字根；符號選單開啟時為「符」。
+    fn input_display(&self) -> String {
+        if self.panel == Panel::Symbols && self.code.is_empty() {
             "符".to_string()
         } else {
             radicals::to_radicals(&self.code)
         }
+    }
+
+    /// 組字區要顯示的文字：游標前的字、正在打的字根、游標後的字。
+    pub fn preedit(&self) -> String {
+        let mut s = String::new();
+        for seg in &self.segments[..self.cursor] {
+            s.push_str(&seg.text);
+        }
+        s.push_str(&self.input_display());
+        for seg in &self.segments[self.cursor..] {
+            s.push_str(&seg.text);
+        }
+        s
+    }
+
+    /// 組字區中游標的位置（UTF-16 單位）：在正在打的字根之後。
+    pub fn preedit_caret(&self) -> usize {
+        let before: usize = self.segments[..self.cursor].iter().map(|s| s.text.encode_utf16().count()).sum();
+        before + self.input_display().encode_utf16().count()
+    }
+
+    /// 組字區每個 UTF-16 單位的顯示屬性（ATTR_*），長度與 [`Engine::preedit`] 相同。
+    pub fn preedit_attrs(&self) -> Vec<u8> {
+        let mut v = Vec::new();
+        let seg_attr = |i: usize| if self.panel == Panel::Segment(i) { ATTR_TARGET } else { ATTR_CONVERTED };
+        for (i, seg) in self.segments[..self.cursor].iter().enumerate() {
+            v.extend(std::iter::repeat(seg_attr(i)).take(seg.text.encode_utf16().count()));
+        }
+        v.extend(std::iter::repeat(ATTR_INPUT).take(self.input_display().encode_utf16().count()));
+        for (i, seg) in self.segments.iter().enumerate().skip(self.cursor) {
+            v.extend(std::iter::repeat(seg_attr(i)).take(seg.text.encode_utf16().count()));
+        }
+        v
     }
 
     /// 待送出的文字；取走後由呼叫端呼叫 [`Engine::clear_commit`]。
@@ -208,6 +401,11 @@ impl Engine {
     /// 候選清單是否該顯示。
     pub fn candidates_visible(&self) -> bool {
         self.panel != Panel::Closed && !self.candidates.is_empty()
+    }
+
+    /// 目前顯示的是聯想詞（以 Shift+數字選取）。
+    pub fn is_association(&self) -> bool {
+        self.panel == Panel::Assoc && !self.candidates.is_empty()
     }
 
     /// 全部候選（不只目前這頁）。
@@ -231,29 +429,42 @@ impl Engine {
         (start.min(n), (n.saturating_sub(start)).min(PAGE_SIZE))
     }
 
-    /// 候選的提示文字：該字的倉頡字根（例如「竹手戈」）。
+    /// 候選的提示文字：字詞的倉頡字根（例如「竹手戈」）；聯想詞提示選取方式。
     pub fn candidate_comment(&self, index: usize) -> String {
-        self.candidates()
-            .get(index)
-            .map(|c| radicals::to_radicals(&c.code))
-            .unwrap_or_default()
+        match self.candidates().get(index) {
+            Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
+            Some(c) => radicals::to_radicals(&c.code),
+            None => String::new(),
+        }
     }
 
-    /// 清掉組字、清單與待送出文字（焦點切換、組字被應用程式終止時呼叫）。模式不變。
+    /// 清掉一切（不送出）。模式與選項不變。
     pub fn reset(&mut self) {
         self.code.clear();
+        self.segments.clear();
+        self.cursor = 0;
         self.commit.clear();
+        self.last_commit.clear();
         self.close_panel();
+    }
+
+    /// 送出組字區已選好的字（不含打到一半的碼），清掉其餘狀態。
+    /// 焦點切換、應用程式結束組字時用，避免使用者選好的字消失。
+    pub fn flush(&mut self) {
+        self.code.clear();
+        self.close_panel();
+        self.commit_segments();
+        self.last_commit.clear();
     }
 
     /// 以滑鼠或 UILess 介面選定第 index 個候選。成功回傳 true。
     pub fn select_candidate(&mut self, index: usize) -> bool {
-        if index < self.candidates().len() {
-            self.apply(Action::CommitCandidate(index, None));
-            true
-        } else {
-            false
+        if index >= self.candidates().len() {
+            return false;
         }
+        let action = if self.panel == Panel::Assoc { Action::PickAssoc(index) } else { Action::Choose(index, true, None) };
+        self.apply(action);
+        true
     }
 
     /// 移動反白到第 index 個候選（UILess 介面用）。
@@ -266,39 +477,278 @@ impl Engine {
         }
     }
 
+    // ---- 候選 ----
+
     fn close_panel(&mut self) {
         self.panel = Panel::Closed;
         self.candidates.clear();
         self.highlight = 0;
     }
 
+    /// 一個碼的候選：單字全碼、詞碼完全符合、前綴補全三層（萬用字元時只有前兩層）。
+    fn code_candidates(&self, code: &str) -> Vec<CandidateItem> {
+        let wt = self.words_table();
+        let item = |text: &str, code: String, kind, freq| CandidateItem { text: text.to_string(), code, kind, freq };
+        let mut out: Vec<CandidateItem> = Vec::new();
+        if code.chars().any(is_wildcard) {
+            for m in self.dict.search(self.table, code, MAX_WILDCARD_RESULTS) {
+                out.push(item(m.text, m.code, CandidateKind::Char, m.freq));
+            }
+            for m in self.dict.search(wt, code, PAGE_SIZE * 5) {
+                if !out.iter().any(|c| c.text == m.text) {
+                    out.push(item(m.text, m.code, CandidateKind::Word, m.freq));
+                }
+            }
+            return out;
+        }
+        let chars: Vec<CandidateItem> = self
+            .dict
+            .lookup(self.table, code)
+            .into_iter()
+            .map(|c| item(c.text, code.to_string(), CandidateKind::Char, c.freq))
+            .collect();
+        let words: Vec<CandidateItem> = self
+            .dict
+            .lookup(wt, code)
+            .into_iter()
+            .map(|c| item(c.text, code.to_string(), CandidateKind::Word, c.freq))
+            .collect();
+        out.extend(chars);
+        for w in words {
+            if !out.iter().any(|c| c.text == w.text) {
+                out.push(w);
+            }
+        }
+        if !self.opts.char_first {
+            // 字與詞一起依頻率排；sort_by 是穩定排序，同頻維持原順序。
+            out.sort_by(|a, b| b.freq.cmp(&a.freq));
+        }
+        if code.len() >= 3 {
+            let mut n = 0;
+            for m in self.dict.search(wt, &format!("{code}*"), PAGE_SIZE * 4) {
+                if n >= MAX_COMPLETIONS {
+                    break;
+                }
+                if m.code != code && !out.iter().any(|c| c.text == m.text) {
+                    out.push(item(m.text, m.code, CandidateKind::Completion, m.freq));
+                    n += 1;
+                }
+            }
+        }
+        out
+    }
+
     fn refresh_candidates(&mut self) {
-        if self.panel == Panel::Symbols {
+        if self.panel != Panel::Code && self.panel != Panel::Closed {
             return;
         }
-        self.candidates.clear();
         self.highlight = 0;
         if self.code.is_empty() {
+            self.candidates.clear();
             self.panel = Panel::Closed;
             return;
         }
-        if self.code.chars().any(is_wildcard) {
-            self.candidates = self
-                .dict
-                .search(self.table, &self.code, MAX_WILDCARD_RESULTS)
-                .into_iter()
-                .map(|m| CandidateItem { text: m.text.to_string(), code: m.code })
-                .collect();
-        } else {
-            self.candidates = self
-                .dict
-                .lookup(self.table, &self.code)
-                .into_iter()
-                .map(|c| CandidateItem { text: c.text.to_string(), code: self.code.clone() })
-                .collect();
-        }
+        self.candidates = self.code_candidates(&self.code);
         self.panel = if self.candidates.is_empty() { Panel::Closed } else { Panel::Code };
     }
+
+    /// 聯想詞：游標前（或最後送出）的一兩個漢字開頭的詞，取剩下的部分。
+    fn open_association(&mut self) {
+        self.close_panel();
+        if !self.opts.association || !self.code.is_empty() {
+            return;
+        }
+        let source = if self.segments.is_empty() {
+            self.last_commit.clone()
+        } else {
+            self.segments[..self.cursor].iter().map(|s| s.text.as_str()).collect::<String>()
+        };
+        let tail = han_tail(&source, 2);
+        if tail.is_empty() {
+            return;
+        }
+        let mut items: Vec<CandidateItem> = Vec::new();
+        let mut prefixes = vec![tail.clone()];
+        if tail.chars().count() == 2 {
+            prefixes.push(tail.chars().skip(1).collect());
+        }
+        for p in prefixes {
+            for c in self.dict.continuations(&p, MAX_ASSOC) {
+                if items.len() < MAX_ASSOC && c.text.chars().all(is_han) && !items.iter().any(|x| x.text == c.text) {
+                    items.push(CandidateItem {
+                        text: c.text.to_string(),
+                        code: String::new(),
+                        kind: CandidateKind::Association,
+                        freq: c.freq,
+                    });
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.candidates = items;
+            self.panel = Panel::Assoc;
+        }
+    }
+
+    // ---- 組字區 ----
+
+    fn preedit_chars(&self) -> usize {
+        self.segments.iter().map(|s| s.text.chars().count()).sum()
+    }
+
+    fn insert(&mut self, seg: Segment) -> usize {
+        let at = self.cursor.min(self.segments.len());
+        self.segments.insert(at, seg);
+        self.cursor = at + 1;
+        at
+    }
+
+    fn push_commit(&mut self, s: &str) {
+        self.commit.push_str(s);
+        let tail = han_tail(s, 2);
+        if tail.chars().count() == 2 || !s.chars().last().is_some_and(is_han) {
+            self.last_commit = tail;
+        } else {
+            // 只送出一個漢字：接在前一次送出的最後一字之後。
+            let prev = han_tail(&self.last_commit, 1);
+            self.last_commit = prev + &tail;
+        }
+    }
+
+    fn commit_segments(&mut self) {
+        let text: String = self.segments.iter().map(|s| s.text.as_str()).collect();
+        self.segments.clear();
+        self.cursor = 0;
+        if !text.is_empty() {
+            self.push_commit(&text);
+        }
+    }
+
+    /// 組字區超過上限時，最前面的字送出。
+    fn enforce_limit(&mut self) {
+        while self.preedit_chars() > MAX_PREEDIT_CHARS && self.segments.len() > 1 && self.cursor > 0 {
+            let seg = self.segments.remove(0);
+            self.cursor -= 1;
+            if let Panel::Segment(i) = self.panel {
+                self.panel = if i == 0 { Panel::Closed } else { Panel::Segment(i - 1) };
+            }
+            self.push_commit(&seg.text);
+        }
+    }
+
+    /// 組字區關閉時：放入的字立即送出。
+    fn finish(&mut self) {
+        if !self.opts.preedit && self.code.is_empty() && !matches!(self.panel, Panel::Segment(_)) {
+            self.commit_segments();
+        }
+    }
+
+    /// 重新挑選第 `at` 段附近（往前 ADJUST_WINDOW 段內）沒有鎖定的重碼字。
+    ///
+    /// 窮舉各段候選的組合（每段最多 MAX_OPTIONS 個、最多 ADJUST_WINDOW 段），每個組合以
+    /// 動態規劃找出最好的切詞：連續幾段的字能拼成詞庫裡的詞時用詞頻計分，否則各段單獨計分。
+    fn auto_select(&mut self, at: usize) {
+        if at >= self.segments.len() {
+            return;
+        }
+        // 不跨標點。
+        let mut rs = at;
+        while rs > 0 && !self.segments[rs - 1].breaker {
+            rs -= 1;
+        }
+        let mut re = at + 1;
+        while re < self.segments.len() && !self.segments[re].breaker {
+            re += 1;
+        }
+        if self.segments[at].breaker {
+            return;
+        }
+        let lo = rs.max((at + 1).saturating_sub(ADJUST_WINDOW));
+        let vars: Vec<usize> =
+            (lo..=at).filter(|&i| !self.segments[i].locked && self.segments[i].options.len() > 1).collect();
+        if vars.is_empty() {
+            return;
+        }
+        // 計分範圍：變動的段，左右各加一段固定的上下文。
+        let a = lo.saturating_sub(1).max(rs);
+        let b = (at + 2).min(re);
+
+        let total = self.dict.total_freq().max(1) as f64;
+        let lnp = |f: u32| ((f as f64 + 0.5) / total).ln();
+        let mut memo: HashMap<String, Option<u32>> = HashMap::new();
+        let dict = Arc::clone(&self.dict);
+        let mut word = |s: &str| *memo.entry(s.to_string()).or_insert_with(|| dict.word_freq(s));
+
+        let counts: Vec<usize> = vars.iter().map(|&i| self.segments[i].options.len().min(MAX_OPTIONS)).collect();
+        let mut choice = vec![0usize; vars.len()];
+        let mut best: Option<(f64, Vec<usize>)> = None;
+        loop {
+            // 這個組合下計分範圍內各段的文字與單獨成段的分數。
+            let mut texts: Vec<&str> = Vec::with_capacity(b - a);
+            let mut single: Vec<f64> = Vec::with_capacity(b - a);
+            for i in a..b {
+                let seg = &self.segments[i];
+                match vars.iter().position(|&v| v == i) {
+                    Some(vi) => {
+                        let r = choice[vi];
+                        texts.push(&seg.options[r].0);
+                        single.push(lnp(seg.options[0].1) - RANK_PENALTY * r as f64);
+                    }
+                    None => {
+                        texts.push(&seg.text);
+                        let f = seg.options.iter().find(|o| o.0 == seg.text).map_or(0, |o| o.1);
+                        single.push(lnp(f.max(word(&seg.text).unwrap_or(0))));
+                    }
+                }
+            }
+            let n = texts.len();
+            let mut dp = vec![f64::NEG_INFINITY; n + 1];
+            dp[0] = 0.0;
+            for j in 1..=n {
+                dp[j] = dp[j - 1] + single[j - 1];
+                for g in 2..=MAX_GROUP.min(j) {
+                    let w: String = texts[j - g..j].concat();
+                    if let Some(f) = word(&w) {
+                        dp[j] = dp[j].max(dp[j - g] + lnp(f));
+                    }
+                }
+            }
+            let score = dp[n];
+            if best.as_ref().is_none_or(|(s, _)| score > *s + 1e-9) {
+                best = Some((score, choice.clone()));
+            }
+            // 下一個組合。
+            let mut k = 0;
+            while k < choice.len() {
+                choice[k] += 1;
+                if choice[k] < counts[k] {
+                    break;
+                }
+                choice[k] = 0;
+                k += 1;
+            }
+            if k == choice.len() {
+                break;
+            }
+        }
+        if let Some((_, c)) = best {
+            for (vi, &i) in vars.iter().enumerate() {
+                self.segments[i].text = self.segments[i].options[c[vi]].0.clone();
+            }
+        }
+    }
+
+    /// 碼的候選中可參與自動挑字的部分（不含前綴補全）。
+    fn segment_options(cands: &[CandidateItem]) -> Vec<(String, u32)> {
+        cands
+            .iter()
+            .filter(|c| matches!(c.kind, CandidateKind::Char | CandidateKind::Word))
+            .take(MAX_OPTIONS)
+            .map(|c| (c.text.clone(), c.freq))
+            .collect()
+    }
+
+    // ---- 按鍵 ----
 
     /// 不在組字時，一個可列印字元要輸出什麼；None 表示放行。
     fn idle_output(&self, c: char) -> Option<String> {
@@ -332,33 +782,69 @@ impl Engine {
                 _ => Action::PassThrough,
             };
         }
-
-        let composing = self.is_composing();
-        let has_cands = self.candidates_visible();
-        let n = self.candidates().len();
-
-        if !composing {
-            return match k.key {
-                Key::Char(c) if c.is_ascii_lowercase() => Action::AppendCode(c),
-                Key::Char('`') => Action::OpenSymbols,
-                Key::Char(c) => self.idle_output(c).map_or(Action::PassThrough, Action::Output),
-                Key::Space if self.mode.full_width => Action::Output("\u{3000}".into()),
-                _ => Action::PassThrough,
-            };
+        if self.panel == Panel::Assoc {
+            if let Some(i) = assoc_index(k) {
+                let (start, len) = self.page();
+                return if i < len { Action::PickAssoc(start + i) } else { Action::Ignore };
+            }
+            if k.key == Key::Escape {
+                return Action::ClosePanel;
+            }
         }
+        match self.panel {
+            Panel::Symbols => self.decide_list(k, true),
+            Panel::Segment(_) => self.decide_list(k, false),
+            _ if !self.code.is_empty() => self.decide_code(k),
+            _ if !self.segments.is_empty() => self.decide_preedit(k),
+            _ => self.decide_idle(k),
+        }
+    }
 
-        let symbols = self.panel == Panel::Symbols;
-        let (page_start, page_len) = self.page();
+    /// 符號選單或改字清單開著。
+    fn decide_list(&self, k: &KeyInput, symbols: bool) -> Action {
+        let (start, len) = self.page();
         match k.key {
-            Key::Char(c @ '1'..='9') if has_cands => {
+            Key::Char(c @ '1'..='9') => {
                 let i = (c as usize) - ('1' as usize);
-                if i < page_len {
-                    Action::CommitCandidate(page_start + i, None)
+                if i < len {
+                    Action::Choose(start + i, true, None)
                 } else {
                     Action::Ignore
                 }
             }
-            Key::Char(c) if !symbols && (c.is_ascii_lowercase() || is_wildcard(c)) => {
+            Key::Char('-') => Action::MovePage(-1),
+            Key::Char('=') => Action::MovePage(1),
+            // 改字時直接打碼：關掉清單，開始打新的字。
+            Key::Char(c) if !symbols && c.is_ascii_lowercase() => Action::AppendCode(c),
+            Key::Char(_) => Action::Ignore,
+            Key::Space | Key::Enter => Action::Choose(self.highlight, true, None),
+            Key::Escape | Key::Backspace => Action::ClosePanel,
+            Key::Up | Key::Left => Action::MoveHighlight(-1),
+            Key::Down | Key::Right => Action::MoveHighlight(1),
+            Key::PageUp => Action::MovePage(-1),
+            Key::PageDown => Action::MovePage(1),
+            Key::Home => Action::HighlightTo(0),
+            Key::End => Action::HighlightTo(self.candidates.len().saturating_sub(1)),
+            _ => Action::Ignore,
+        }
+    }
+
+    /// 正在打碼。
+    fn decide_code(&self, k: &KeyInput) -> Action {
+        let has_cands = self.panel == Panel::Code && !self.candidates.is_empty();
+        let n = self.candidates().len();
+        let (page_start, page_len) = self.page();
+        let manual = self.highlight != 0;
+        match k.key {
+            Key::Char(c @ '1'..='9') if has_cands => {
+                let i = (c as usize) - ('1' as usize);
+                if i < page_len {
+                    Action::Choose(page_start + i, true, None)
+                } else {
+                    Action::Ignore
+                }
+            }
+            Key::Char(c) if c.is_ascii_lowercase() || is_wildcard(c) => {
                 if self.code.len() < MAX_INPUT_LEN {
                     Action::AppendCode(c)
                 } else {
@@ -367,18 +853,17 @@ impl Engine {
             }
             Key::Char('-') if has_cands => Action::MovePage(-1),
             Key::Char('=') if has_cands => Action::MovePage(1),
-            Key::Char(c) if has_cands && !symbols && !c.is_ascii_alphanumeric() => {
-                // 頂字：送出反白的字，再輸出標點。
-                Action::CommitCandidate(self.highlight, self.idle_output(c))
+            Key::Char(c) if has_cands && !c.is_ascii_alphanumeric() => {
+                // 頂字：放入反白的字，再放入標點。
+                let p = punct::chinese_punct(c).map_or_else(|| punct::to_full_width(c).to_string(), str::to_string);
+                Action::Choose(self.highlight, manual, Some(p))
             }
             Key::Char(_) => Action::Ignore,
-            Key::Space if has_cands => Action::CommitCandidate(self.highlight, None),
+            Key::Space if has_cands => Action::Choose(self.highlight, manual, None),
             Key::Space => Action::Ignore,
-            Key::Enter if symbols && has_cands => Action::CommitCandidate(self.highlight, None),
             Key::Enter => Action::CommitRawCode,
-            Key::Backspace if symbols => Action::ClearAll,
             Key::Backspace => Action::PopCode,
-            Key::Escape => Action::ClearAll,
+            Key::Escape => Action::ClearCode,
             Key::Up | Key::Left if has_cands => Action::MoveHighlight(-1),
             Key::Down | Key::Right if has_cands => Action::MoveHighlight(1),
             Key::PageUp if has_cands => Action::MovePage(-1),
@@ -389,12 +874,51 @@ impl Engine {
         }
     }
 
+    /// 組字區有字、沒在打碼。
+    fn decide_preedit(&self, k: &KeyInput) -> Action {
+        match k.key {
+            Key::Char(c) if c.is_ascii_lowercase() => Action::AppendCode(c),
+            Key::Char('`') => Action::OpenSymbols,
+            Key::Char(c) => Action::Output(self.idle_output(c).unwrap_or_else(|| c.to_string())),
+            Key::Space if self.mode.full_width => Action::Output("\u{3000}".into()),
+            Key::Space => Action::Ignore,
+            Key::Enter => Action::CommitAll,
+            Key::Escape => Action::ClearAll,
+            Key::Backspace => Action::DeleteBefore,
+            Key::Delete => Action::DeleteAfter,
+            Key::Left => Action::CursorMove(-1),
+            Key::Right => Action::CursorMove(1),
+            Key::Home => Action::CursorTo(0),
+            Key::End => Action::CursorTo(self.segments.len()),
+            Key::Down => Action::EditSegment,
+            _ => Action::Ignore,
+        }
+    }
+
+    /// 什麼都沒有（可能開著聯想詞）。
+    fn decide_idle(&self, k: &KeyInput) -> Action {
+        match k.key {
+            Key::Char(c) if c.is_ascii_lowercase() => Action::AppendCode(c),
+            Key::Char('`') => Action::OpenSymbols,
+            Key::Char(c) => self.idle_output(c).map_or(Action::PassThrough, Action::Output),
+            Key::Space if self.mode.full_width => Action::Output("\u{3000}".into()),
+            _ => Action::PassThrough,
+        }
+    }
+
     fn apply(&mut self, action: Action) {
+        // 聯想詞在任何其他動作之前消失。
+        if self.panel == Panel::Assoc && !matches!(action, Action::PickAssoc(_) | Action::Ignore) {
+            self.close_panel();
+        }
         let n = self.candidates().len();
         match action {
             Action::PassThrough | Action::Ignore => {}
             Action::ToggleFullWidth => self.mode.full_width = !self.mode.full_width,
             Action::AppendCode(c) => {
+                if matches!(self.panel, Panel::Segment(_)) {
+                    self.close_panel();
+                }
                 self.code.push(c);
                 self.refresh_candidates();
             }
@@ -402,27 +926,36 @@ impl Engine {
                 self.code.pop();
                 self.refresh_candidates();
             }
+            Action::ClearCode => {
+                self.code.clear();
+                self.close_panel();
+            }
             Action::ClearAll => {
                 self.code.clear();
+                self.segments.clear();
+                self.cursor = 0;
                 self.close_panel();
             }
             Action::CommitRawCode => {
                 let raw = std::mem::take(&mut self.code);
-                self.commit.push_str(&raw);
                 self.close_panel();
+                self.insert(Segment::fixed(raw, true));
+                self.commit_segments();
             }
-            Action::CommitCandidate(i, then) => {
-                if let Some(c) = self.candidates().get(i) {
-                    let text = c.text.clone();
-                    self.commit.push_str(&text);
-                    self.code.clear();
-                    self.close_panel();
-                    if let Some(t) = then {
-                        self.commit.push_str(&t);
-                    }
+            Action::CommitAll => {
+                self.close_panel();
+                self.commit_segments();
+                self.open_association();
+            }
+            Action::Choose(i, manual, then) => self.choose(i, manual, then),
+            Action::Output(s) => {
+                if self.opts.preedit && !self.segments.is_empty() {
+                    self.insert(Segment::fixed(s, true));
+                    self.enforce_limit();
+                } else {
+                    self.push_commit(&s);
                 }
             }
-            Action::Output(s) => self.commit.push_str(&s),
             Action::MoveHighlight(d) => {
                 if n > 0 {
                     self.highlight = (self.highlight as isize + d).clamp(0, n as isize - 1) as usize;
@@ -446,9 +979,108 @@ impl Engine {
                 self.panel = Panel::Symbols;
                 self.candidates = punct::SYMBOLS
                     .iter()
-                    .map(|s| CandidateItem { text: s.to_string(), code: String::new() })
+                    .map(|s| CandidateItem {
+                        text: s.to_string(),
+                        code: String::new(),
+                        kind: CandidateKind::Symbol,
+                        freq: 0,
+                    })
                     .collect();
                 self.highlight = 0;
+            }
+            Action::ClosePanel => self.close_panel(),
+            Action::CursorMove(d) => {
+                self.cursor = (self.cursor as isize + d).clamp(0, self.segments.len() as isize) as usize;
+            }
+            Action::CursorTo(i) => self.cursor = i.min(self.segments.len()),
+            Action::DeleteBefore => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.segments.remove(self.cursor);
+                    if self.cursor > 0 {
+                        self.auto_select(self.cursor - 1);
+                    }
+                }
+            }
+            Action::DeleteAfter => {
+                if self.cursor < self.segments.len() {
+                    self.segments.remove(self.cursor);
+                    if self.cursor > 0 {
+                        self.auto_select(self.cursor - 1);
+                    }
+                }
+            }
+            Action::EditSegment => {
+                if self.segments.is_empty() {
+                    return;
+                }
+                let i = self.cursor.min(self.segments.len() - 1);
+                let seg = &self.segments[i];
+                if seg.code.is_empty() {
+                    return;
+                }
+                let cands = self.code_candidates(&seg.code.clone());
+                if cands.is_empty() {
+                    return;
+                }
+                self.highlight = cands.iter().position(|c| c.text == self.segments[i].text).unwrap_or(0);
+                self.candidates = cands;
+                self.panel = Panel::Segment(i);
+            }
+            Action::PickAssoc(i) => {
+                let Some(text) = self.candidates.get(i).map(|c| c.text.clone()) else { return };
+                self.close_panel();
+                if self.opts.preedit && !self.segments.is_empty() {
+                    self.insert(Segment::fixed(text, false));
+                    self.enforce_limit();
+                } else {
+                    self.push_commit(&text);
+                }
+                self.open_association();
+            }
+        }
+        self.finish();
+    }
+
+    fn choose(&mut self, i: usize, manual: bool, then: Option<String>) {
+        let Some(cand) = self.candidates.get(i).cloned() else { return };
+        match self.panel {
+            Panel::Segment(s) => {
+                self.close_panel();
+                if let Some(seg) = self.segments.get_mut(s) {
+                    seg.text = cand.text;
+                    seg.locked = true;
+                }
+                // 改了一個字，後面的字可能因此組成詞。
+                if s + 1 < self.segments.len() {
+                    self.auto_select((s + 1 + ADJUST_WINDOW - 1).min(self.segments.len() - 1));
+                }
+            }
+            Panel::Symbols => {
+                self.close_panel();
+                if self.opts.preedit && !self.segments.is_empty() {
+                    self.insert(Segment::fixed(cand.text, true));
+                    self.enforce_limit();
+                } else {
+                    self.push_commit(&cand.text);
+                }
+            }
+            _ => {
+                let code = std::mem::take(&mut self.code);
+                let cands = std::mem::take(&mut self.candidates);
+                self.close_panel();
+                let auto = !manual && matches!(cand.kind, CandidateKind::Char | CandidateKind::Word);
+                let options = if auto { Self::segment_options(&cands) } else { vec![(cand.text.clone(), cand.freq)] };
+                let at = self.insert(Segment { text: cand.text, code, options, locked: !auto, breaker: false });
+                self.auto_select(at);
+                if let Some(p) = &then {
+                    self.insert(Segment::fixed(p.clone(), true));
+                }
+                self.enforce_limit();
+                self.finish();
+                if then.is_none() {
+                    self.open_association();
+                }
             }
         }
     }
@@ -459,9 +1091,13 @@ impl Engine {
     }
 
     /// 處理按鍵；回傳是否吃掉這個鍵。送出的文字可由 [`Engine::commit_text`] 取得。
+    /// 放行的鍵也可能讓聯想詞消失（呼叫端應據此更新候選視窗）。
     pub fn process_key(&mut self, k: &KeyInput) -> bool {
         let action = self.decide(k);
         if action == Action::PassThrough {
+            if self.panel == Panel::Assoc {
+                self.close_panel();
+            }
             return false;
         }
         self.apply(action);
@@ -474,7 +1110,15 @@ mod tests {
     use super::*;
     use crate::fcd::tests::sample_dict;
 
+    /// M1 的打法：沒有組字區、沒有聯想。
     fn engine() -> Engine {
+        let mut e = Engine::new(Arc::new(sample_dict()));
+        e.set_options(Options { preedit: false, association: false, ..Options::default() });
+        e
+    }
+
+    /// 預設選項（組字區、聯想）。
+    fn m2() -> Engine {
         Engine::new(Arc::new(sample_dict()))
     }
 
@@ -494,9 +1138,26 @@ mod tests {
         s
     }
 
+    /// 有聯想詞時按 Esc 關掉（不動組字區）。
+    fn close_assoc(e: &mut Engine) {
+        if e.is_association() {
+            assert!(key(e, Key::Escape));
+        }
+        assert!(!e.is_association());
+    }
+
+    /// 清空組字區。
+    fn clear(e: &mut Engine) {
+        close_assoc(e);
+        key(e, Key::Escape);
+        assert!(!e.is_composing());
+    }
+
     fn texts(e: &Engine) -> Vec<&str> {
         e.candidates().iter().map(|c| c.text.as_str()).collect()
     }
+
+    // ---- M1 打法 ----
 
     #[test]
     fn types_a_character() {
@@ -561,10 +1222,11 @@ mod tests {
         let mut e = engine();
         type_str(&mut e, "o*");
         assert_eq!(e.preedit(), "人*");
-        assert_eq!(texts(&e), ["們", "什", "午"]);
+        assert_eq!(texts(&e), ["們", "今", "什", "午", "侯", "今天"]);
         assert_eq!(e.candidate_comment(0), "人日弓");
+        assert_eq!(e.candidates()[5].kind, CandidateKind::Word);
         type_str(&mut e, "3");
-        assert_eq!(take(&mut e), "午");
+        assert_eq!(take(&mut e), "什");
         type_str(&mut e, "h?i");
         assert_eq!(texts(&e), ["我"]);
     }
@@ -650,7 +1312,7 @@ mod tests {
         for k in [KeyInput::ch('1'), KeyInput::ch('A'), KeyInput::plain(Key::Space)] {
             assert!(!e.test_key(&k));
         }
-        for k in [Key::Space, Key::Backspace, Key::Escape, Key::Enter, Key::Up, Key::Other] {
+        for k in [Key::Space, Key::Backspace, Key::Escape, Key::Enter, Key::Up, Key::Other, Key::Delete] {
             assert!(!e.test_key(&KeyInput::plain(k)), "{k:?}");
         }
     }
@@ -759,35 +1421,45 @@ mod tests {
 
     #[test]
     fn test_key_matches_process_key_and_has_no_side_effects() {
-        let mut e = engine();
-        let keys = [
-            KeyInput::ch('h'),
-            KeyInput::plain(Key::Other),
-            KeyInput::ch('q'),
-            KeyInput::plain(Key::Backspace),
-            KeyInput::ch('q'),
-            KeyInput::ch('i'),
-            KeyInput::plain(Key::Down),
-            KeyInput::ch(','),
-            KeyInput::plain(Key::Space),
-            KeyInput::ch('`'),
-            KeyInput::plain(Key::PageDown),
-            KeyInput::ch('1'),
-            KeyInput::ch('1'),
-            KeyInput::plain(Key::Enter),
-        ];
-        for k in keys {
-            let before = (e.code().to_string(), e.commit_text().to_string(), e.highlight());
-            let t = e.test_key(&k);
-            assert_eq!(before, (e.code().to_string(), e.commit_text().to_string(), e.highlight()));
-            assert_eq!(t, e.process_key(&k), "{k:?}");
+        for mut e in [engine(), m2()] {
+            let keys = [
+                KeyInput::ch('h'),
+                KeyInput::plain(Key::Other),
+                KeyInput::ch('q'),
+                KeyInput::plain(Key::Backspace),
+                KeyInput::ch('q'),
+                KeyInput::ch('i'),
+                KeyInput::plain(Key::Down),
+                KeyInput::ch(','),
+                KeyInput::plain(Key::Space),
+                KeyInput::ch('`'),
+                KeyInput::plain(Key::PageDown),
+                KeyInput::ch('1'),
+                KeyInput::ch('1'),
+                KeyInput::ch('h'),
+                KeyInput::ch('q'),
+                KeyInput::ch('i'),
+                KeyInput::plain(Key::Space),
+                KeyInput::shifted('!'),
+                KeyInput::plain(Key::Left),
+                KeyInput::plain(Key::Down),
+                KeyInput::plain(Key::Escape),
+                KeyInput::plain(Key::Delete),
+                KeyInput::plain(Key::Enter),
+            ];
+            for k in keys {
+                let snap = |e: &Engine| (e.preedit(), e.commit_text().to_string(), e.highlight(), e.candidates().len());
+                let before = snap(&e);
+                let t = e.test_key(&k);
+                assert_eq!(before, snap(&e));
+                assert_eq!(t, e.process_key(&k), "{k:?}");
+            }
         }
-        assert_eq!(e.commit_text(), "我，「");
     }
 
     #[test]
     fn reset_clears_everything_but_mode() {
-        let mut e = engine();
+        let mut e = m2();
         e.set_mode(Mode { chinese: true, full_width: true });
         type_str(&mut e, "hqi");
         key(&mut e, Key::Space);
@@ -796,6 +1468,7 @@ mod tests {
         assert!(!e.is_composing());
         assert!(!e.candidates_visible());
         assert_eq!(e.commit_text(), "");
+        assert_eq!(e.preedit(), "");
         assert!(e.mode().full_width);
     }
 
@@ -805,5 +1478,310 @@ mod tests {
         assert!(e.set_table(TableId::Cangjie5));
         type_str(&mut e, "su");
         assert!(!e.candidates_visible());
+        assert!(!e.set_table(TableId::Words3R1));
+    }
+
+    // ---- M2：組字區 ----
+
+    #[test]
+    fn preedit_holds_text_until_enter() {
+        let mut e = m2();
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        assert_eq!(e.commit_text(), "");
+        assert_eq!(e.preedit(), "我");
+        assert!(e.is_composing());
+        type_str(&mut e, "oan");
+        assert_eq!(e.preedit(), "我人日弓");
+        assert_eq!(e.preedit_caret(), 4);
+        assert_eq!(e.preedit_attrs(), [ATTR_CONVERTED, ATTR_INPUT, ATTR_INPUT, ATTR_INPUT]);
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我們");
+        assert!(key(&mut e, Key::Enter));
+        assert_eq!(take(&mut e), "我們");
+        assert!(!e.is_composing());
+    }
+
+    #[test]
+    fn auto_select_fixes_homophone_by_word() {
+        let mut e = m2();
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "su");
+        // 單獨打 su 的首選是「已」，但「自己」是詞。
+        assert_eq!(texts(&e)[0], "已");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "自己");
+        // 下午：oj 單獨是「什」。
+        clear(&mut e);
+        type_str(&mut e, "mf");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "oj");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "下午");
+        // 沒有詞可組時維持首選。
+        clear(&mut e);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我已");
+    }
+
+    #[test]
+    fn manual_choice_is_locked() {
+        let mut e = m2();
+        type_str(&mut e, "su");
+        e.process_key(&KeyInput::ch('1')); // 數字鍵選的「已」鎖定
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "已自");
+        clear(&mut e);
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "su");
+        e.process_key(&KeyInput::ch('1'));
+        assert_eq!(e.preedit(), "自已");
+    }
+
+    #[test]
+    fn punctuation_breaks_words() {
+        let mut e = m2();
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        e.process_key(&KeyInput::ch(','));
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "自，已");
+        // 頂字也進組字區。
+        type_str(&mut e, "hqi");
+        e.process_key(&KeyInput::ch('.'));
+        assert_eq!(e.preedit(), "自，已我。");
+        assert_eq!(e.commit_text(), "");
+    }
+
+    #[test]
+    fn word_codes_and_tiers() {
+        let mut e = m2();
+        // onmk：單字全碼「侯」優先，詞「今天」其次。
+        type_str(&mut e, "onmk");
+        assert_eq!(texts(&e), ["侯", "今天"]);
+        assert_eq!(e.candidates()[1].kind, CandidateKind::Word);
+        e.process_key(&KeyInput::ch('2'));
+        assert_eq!(e.preedit(), "今天");
+        key(&mut e, Key::Escape);
+        // 關閉單字全碼優先：依頻率。
+        e.set_options(Options { char_first: false, ..Options::default() });
+        type_str(&mut e, "onmk");
+        assert_eq!(texts(&e), ["今天", "侯"]);
+        key(&mut e, Key::Escape);
+        // 簡碼打詞：llyk = 中文。
+        e.set_options(Options::default());
+        type_str(&mut e, "llyk");
+        assert_eq!(texts(&e), ["中文"]);
+        key(&mut e, Key::Escape);
+        // 前綴補全：三碼以上。
+        type_str(&mut e, "hio");
+        assert_eq!(texts(&e), ["我們"]);
+        assert_eq!(e.candidates()[0].kind, CandidateKind::Completion);
+        assert_eq!(e.candidate_comment(0), "竹戈人弓");
+        key(&mut e, Key::Escape);
+        type_str(&mut e, "hi");
+        assert!(!e.candidates_visible());
+        // 規則二。
+        key(&mut e, Key::Escape);
+        e.set_options(Options { word_rule: Rule::Rime5, ..Options::default() });
+        type_str(&mut e, "mubvw");
+        assert_eq!(texts(&e), ["電腦"]);
+    }
+
+    #[test]
+    fn cursor_editing() {
+        let mut e = m2();
+        for code in ["hqi", "oan", "l"] {
+            type_str(&mut e, code);
+            key(&mut e, Key::Space);
+        }
+        assert_eq!(e.preedit(), "我們中");
+        close_assoc(&mut e);
+        key(&mut e, Key::Left);
+        assert_eq!(e.preedit_caret(), 2);
+        // 在游標處插入。
+        type_str(&mut e, "yk");
+        assert_eq!(e.preedit(), "我們卜大中");
+        assert_eq!(e.preedit_caret(), 4);
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我們文中");
+        close_assoc(&mut e);
+        // Backspace 刪游標前、Delete 刪游標後。
+        key(&mut e, Key::Backspace);
+        assert_eq!(e.preedit(), "我們中");
+        key(&mut e, Key::Delete);
+        assert_eq!(e.preedit(), "我們");
+        key(&mut e, Key::Home);
+        assert_eq!(e.preedit_caret(), 0);
+        key(&mut e, Key::Delete);
+        assert_eq!(e.preedit(), "們");
+        key(&mut e, Key::End);
+        key(&mut e, Key::Backspace);
+        assert!(!e.is_composing());
+        // 什麼都沒有時 Backspace 放行。
+        assert!(!key(&mut e, Key::Backspace));
+    }
+
+    #[test]
+    fn edit_segment_with_down_arrow() {
+        let mut e = m2();
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我已");
+        close_assoc(&mut e);
+        key(&mut e, Key::Left);
+        assert!(key(&mut e, Key::Down));
+        assert_eq!(texts(&e), ["已", "己", "巳"]);
+        assert_eq!(e.highlight(), 0);
+        assert_eq!(e.preedit_attrs(), [ATTR_CONVERTED, ATTR_TARGET]);
+        e.process_key(&KeyInput::ch('2'));
+        assert_eq!(e.preedit(), "我己");
+        assert!(!e.candidates_visible());
+        // 標點段不能改。
+        e.process_key(&KeyInput::ch(','));
+        key(&mut e, Key::Left);
+        key(&mut e, Key::Down);
+        assert!(!e.candidates_visible() || e.is_association());
+        // 改字時直接打碼：關掉清單，開始打字。
+        key(&mut e, Key::Home);
+        key(&mut e, Key::Down);
+        type_str(&mut e, "l");
+        assert_eq!(e.code(), "l");
+        assert_eq!(texts(&e), ["中"]);
+    }
+
+    #[test]
+    fn preedit_overflow_commits_front() {
+        let mut e = m2();
+        e.set_options(Options { association: false, ..Options::default() });
+        for _ in 0..MAX_PREEDIT_CHARS {
+            type_str(&mut e, "hqi");
+            key(&mut e, Key::Space);
+        }
+        assert_eq!(e.commit_text(), "");
+        type_str(&mut e, "llyk");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "我我");
+        assert_eq!(e.preedit().chars().count(), MAX_PREEDIT_CHARS);
+    }
+
+    #[test]
+    fn flush_keeps_chosen_text_and_drops_code() {
+        let mut e = m2();
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "oa");
+        e.flush();
+        assert_eq!(take(&mut e), "我");
+        assert!(!e.is_composing());
+        // 切到英文：已選的字加上打到一半的碼。
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "oa");
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert_eq!(take(&mut e), "我oa");
+    }
+
+    #[test]
+    fn digits_and_letters_go_into_preedit() {
+        let mut e = m2();
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        assert!(e.process_key(&KeyInput::ch('3')));
+        assert!(e.process_key(&KeyInput::ch('A')));
+        assert_eq!(e.preedit(), "我3A");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "我3A");
+    }
+
+    // ---- M2：聯想 ----
+
+    #[test]
+    fn association_after_choice() {
+        let mut e = m2();
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert!(e.is_association());
+        assert_eq!(texts(&e), ["灣", "北", "北市"]);
+        assert_eq!(e.candidate_comment(0), "聯想詞：Shift＋數字");
+        // Shift+2 選「北」。
+        assert!(e.process_key(&KeyInput::shifted('@')));
+        assert_eq!(e.preedit(), "台北");
+        assert!(e.is_association());
+        assert_eq!(texts(&e), ["市"]);
+        // 打下一個碼，聯想消失。
+        type_str(&mut e, "l");
+        assert!(!e.is_association());
+        assert_eq!(texts(&e), ["中"]);
+        key(&mut e, Key::Escape);
+        // Esc 只關聯想，組字區保留。
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "台北");
+        // 送出後也有聯想。
+        assert_eq!(texts(&e), ["市"]);
+    }
+
+    #[test]
+    fn association_without_preedit_and_passthrough_closes_it() {
+        let mut e = m2();
+        e.set_options(Options { preedit: false, ..Options::default() });
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "台");
+        assert!(e.is_association());
+        // Shift+1 選「灣」，直接送出。
+        e.process_key(&KeyInput::shifted('!'));
+        assert_eq!(take(&mut e), "灣");
+        // 「台灣」之後沒有聯想。
+        assert!(!e.candidates_visible());
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        take(&mut e);
+        assert!(e.is_association());
+        // 放行的鍵（數字）讓聯想消失。
+        assert!(!e.process_key(&KeyInput::ch('5')));
+        assert!(!e.candidates_visible());
+        // 頁上沒有的 Shift+數字吃掉、不動作。
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        take(&mut e);
+        assert!(e.process_key(&KeyInput::shifted('(')));
+        assert_eq!(e.commit_text(), "");
+        assert!(e.is_association());
+        // 關掉聯想。
+        e.set_options(Options { preedit: false, association: false, ..Options::default() });
+        assert!(!e.candidates_visible());
+    }
+
+    #[test]
+    fn association_after_enter_and_punctuation() {
+        let mut e = m2();
+        type_str(&mut e, "mbwu");
+        key(&mut e, Key::Space);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "電");
+        assert_eq!(texts(&e), ["影", "腦"]);
+        // 標點之後沒有聯想。
+        key(&mut e, Key::Escape);
+        type_str(&mut e, "mbwu");
+        e.process_key(&KeyInput::ch(','));
+        assert!(!e.candidates_visible());
+    }
+
+    #[test]
+    fn han_tail_helper() {
+        assert_eq!(han_tail("abc台灣", 2), "台灣");
+        assert_eq!(han_tail("台灣大", 2), "灣大");
+        assert_eq!(han_tail("台，", 2), "");
+        assert_eq!(han_tail("", 2), "");
     }
 }

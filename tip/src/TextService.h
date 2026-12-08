@@ -73,9 +73,9 @@ private:
     IUnknown* Self() { return static_cast<ITfTextInputProcessorEx*>(this); }
 
     // 依引擎目前狀態更新文件與候選清單：先送出 commit，再顯示 preedit（空字串表示結束組字）。
-    HRESULT UpdateDocument(ITfContext* ctx);
-    // 取消組字（清空組字區文字），用於焦點切換與停用。
-    void CancelComposition(bool allowAsync);
+    HRESULT UpdateDocument(ITfContext* ctx, bool allowAsync = true);
+    // 送出組字區已選好的字、丟掉打到一半的碼並結束組字；用於焦點切換、停用、關閉輸入法。
+    void CommitPending(bool allowAsync);
     // 切換中英；ctx 用來送出切換時打到一半的碼。
     void ToggleChinese(ITfContext* ctx);
     // 模式改變後更新語言列與 conversion compartment。
@@ -84,9 +84,10 @@ private:
 
     // 以下只能在 edit session 中呼叫。
     HRESULT StartComposition(TfEditCookie ec, ITfContext* ctx);
-    HRESULT SetCompositionText(TfEditCookie ec, const std::wstring& text, bool inputAttribute);
+    // 設定組字區文字；沒有 preedit 時清掉顯示屬性、游標放在尾端。
+    HRESULT SetCompositionText(TfEditCookie ec, const std::wstring& text, const PreeditState* preedit);
     void EndComposition(TfEditCookie ec);
-    void UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap);
+    void UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap, size_t caret);
 
     // compartment
     HRESULT GetCompartmentDword(REFGUID guid, DWORD* value) const;
@@ -102,7 +103,8 @@ private:
     DWORD openCloseCookie_ = TF_INVALID_COOKIE;
     DWORD conversionCookie_ = TF_INVALID_COOKIE;
     bool keySinkAdvised_ = false;
-    TfGuidAtom inputAttrAtom_ = TF_INVALID_GUIDATOM;
+    // 三種顯示屬性（FC_ATTR_INPUT、CONVERTED、TARGET）的 atom。
+    TfGuidAtom attrAtoms_[3] = {TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM, TF_INVALID_GUIDATOM};
 
     Microsoft::WRL::ComPtr<ITfComposition> composition_;
     Microsoft::WRL::ComPtr<ITfContext> compositionContext_;

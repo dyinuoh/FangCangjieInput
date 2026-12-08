@@ -47,7 +47,7 @@ try {
         cargo build --release --quiet -p dictc
         if ($LASTEXITCODE -ne 0) { return }
         New-Item -ItemType Directory -Force (Join-Path $root 'build\data') | Out-Null
-        & (Join-Path $root 'target\release\dictc.exe') build --cangjie3 data\cangjie3.tsv -o build\data\system.fcd
+        & (Join-Path $root 'target\release\dictc.exe') build --cangjie3 data\cangjie3.tsv --words data\words.tsv -o build\data\system.fcd
     }
 
     $msbuild = Find-MSBuild

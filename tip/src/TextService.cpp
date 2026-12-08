@@ -124,7 +124,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     ComPtr<ITfCategoryMgr> categoryMgr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
                                    IID_PPV_ARGS(&categoryMgr)))) {
-        categoryMgr->RegisterGUID(GUID_FangCangDisplayAttributeInput, &inputAttrAtom_);
+        for (ULONG i = 0; i < kDisplayAttributeCount && i < ARRAYSIZE(attrAtoms_); ++i)
+            categoryMgr->RegisterGUID(*DisplayAttributeGuid(i), &attrAtoms_[i]);
     }
 
     // 詞庫載入失敗時仍然啟用，但不攔任何鍵，避免使用者無法打字。
@@ -153,7 +154,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
 STDMETHODIMP TextService::Deactivate() {
     FC_COM_GUARD_BEGIN
-    if (composition_) CancelComposition(/*allowAsync=*/false);
+    CommitPending(/*allowAsync=*/false);
     composition_.Reset();
     compositionContext_.Reset();
 
@@ -201,10 +202,9 @@ STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
     FC_COM_GUARD_BEGIN
-    // 焦點換到別的文件：放棄打到一半的碼。
-    if (composition_) CancelComposition(/*allowAsync=*/true);
+    // 焦點換到別的文件：送出已選好的字，放棄打到一半的碼。
+    CommitPending(/*allowAsync=*/true);
     if (engine_) engine_->Reset();
-    if (candidateUi_) candidateUi_->End();
     shiftAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
@@ -234,8 +234,14 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL
     }
     shiftAlone_ = false;
     FcKey key;
-    if (engine_ && KeyboardOpen() && TranslateVirtualKey(wParam, &key))
+    if (engine_ && KeyboardOpen() && TranslateVirtualKey(wParam, &key)) {
         *pfEaten = engine_->TestKey(key) ? TRUE : FALSE;
+        // 放行的鍵不會再進 OnKeyDown：聯想詞在這裡就收掉。
+        if (!*pfEaten && engine_->IsAssociation()) {
+            engine_->ProcessKey(key);
+            if (candidateUi_) candidateUi_->End();
+        }
+    }
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -252,7 +258,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     FcKey key;
     if (!engine_ || !pic || !KeyboardOpen() || !TranslateVirtualKey(wParam, &key)) return S_OK;
     const uint32_t modeBefore = ModeToConversion(engine_->Mode());
-    if (!engine_->ProcessKey(key)) return S_OK;
+    const bool hadAssociation = engine_->IsAssociation();
+    if (!engine_->ProcessKey(key)) {
+        if (hadAssociation && candidateUi_) candidateUi_->End();
+        return S_OK;
+    }
     *pfEaten = TRUE;
 
     HRESULT hr = UpdateDocument(pic);
@@ -292,10 +302,20 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext*, REFGUID, BOOL* pfEaten) {
 
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) {
     FC_COM_GUARD_BEGIN
-    // 應用程式結束了組字（例如滑鼠點到別處）：清掉留在文件裡的字根，重設引擎。
+    // 應用程式結束了組字（例如滑鼠點到別處）：組字區只留下已選好的字（去掉字根），重設引擎。
+    std::wstring keep;
+    if (engine_) {
+        engine_->Flush();
+        keep = engine_->TakeCommit();
+    }
     if (composition_ && pComposition == composition_.Get()) {
         ComPtr<ITfRange> range;
-        if (SUCCEEDED(composition_->GetRange(&range)) && range) range->SetText(ecWrite, 0, L"", 0);
+        if (SUCCEEDED(composition_->GetRange(&range)) && range) {
+            range->SetText(ecWrite, 0, keep.c_str(), static_cast<LONG>(keep.size()));
+            ComPtr<ITfProperty> attr;
+            if (compositionContext_ && SUCCEEDED(compositionContext_->GetProperty(GUID_PROP_ATTRIBUTE, &attr)) && attr)
+                attr->Clear(ecWrite, range.Get());
+        }
         composition_.Reset();
         compositionContext_.Reset();
     }
@@ -316,9 +336,13 @@ STDMETHODIMP TextService::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo**
 STDMETHODIMP TextService::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) {
     if (!ppInfo) return E_INVALIDARG;
     *ppInfo = nullptr;
-    if (guid != GUID_FangCangDisplayAttributeInput) return E_INVALIDARG;
-    *ppInfo = new (std::nothrow) DisplayAttributeInfo();
-    return *ppInfo ? S_OK : E_OUTOFMEMORY;
+    for (ULONG i = 0; i < kDisplayAttributeCount; ++i) {
+        if (guid == *DisplayAttributeGuid(i)) {
+            *ppInfo = new (std::nothrow) DisplayAttributeInfo(i);
+            return *ppInfo ? S_OK : E_OUTOFMEMORY;
+        }
+    }
+    return E_INVALIDARG;
 }
 
 // ---- ITfCompartmentEventSink ----
@@ -327,11 +351,10 @@ STDMETHODIMP TextService::OnChange(REFGUID rguid) {
     FC_COM_GUARD_BEGIN
     if (syncingMode_ || !engine_) return S_OK;
     if (rguid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
-        // 應用程式或系統關閉了輸入法：放棄組字。
+        // 應用程式或系統關閉了輸入法：送出已選好的字，結束組字。
         if (!KeyboardOpen()) {
-            if (composition_) CancelComposition(/*allowAsync=*/true);
+            CommitPending(/*allowAsync=*/true);
             engine_->Reset();
-            if (candidateUi_) candidateUi_->End();
         }
     } else if (rguid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
         DWORD conv = 0;
@@ -361,9 +384,15 @@ void TextService::OnCandidateHighlighted(UINT index) {
 }
 
 void TextService::OnCandidateAborted() {
-    if (composition_) CancelComposition(/*allowAsync=*/true);
-    if (engine_) engine_->Reset();
-    if (candidateUi_) candidateUi_->End();
+    // 應用程式（UILess）要求取消：等同按 Esc。
+    if (!engine_) return;
+    FcKey esc{FC_KEY_ESCAPE, 0, 0};
+    engine_->ProcessKey(esc);
+    if (compositionContext_) {
+        UpdateDocument(compositionContext_.Get());
+    } else if (candidateUi_) {
+        candidateUi_->End();
+    }
 }
 
 // ---- 模式 ----
@@ -446,58 +475,98 @@ void TextService::UnadviseCompartment(REFGUID guid, DWORD* cookie) {
 
 // ---- 組字區 ----
 
-HRESULT TextService::UpdateDocument(ITfContext* ctx) {
+HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
     if (!engine_ || !ctx) return E_UNEXPECTED;
     // 在要求 edit session 的這一刻取快照；非同步 session 晚點執行也用這份內容。
     const std::wstring commit = engine_->TakeCommit();
-    const std::wstring preedit = engine_->Preedit();
+    const PreeditState preedit = engine_->PreeditDetail();
     const CandidateSnapshot snap = engine_->Candidates();
     ComPtr<ITfContext> context(ctx);
-    return EditSession::Run(ctx, clientId_, Self(), [this, context, commit, preedit, snap](TfEditCookie ec) {
-        // 非同步 session 執行時，組字可能已在別的文件裡；那就不動它。
-        if (composition_ && compositionContext_.Get() != context.Get()) return S_OK;
+    return EditSession::Run(
+        ctx, clientId_, Self(),
+        [this, context, commit, preedit, snap](TfEditCookie ec) {
+            // 非同步 session 執行時，組字可能已在別的文件裡；那就不動它。
+            if (composition_ && compositionContext_.Get() != context.Get()) return S_OK;
 
-        if (!commit.empty()) {
-            HRESULT hr = composition_ ? S_OK : StartComposition(ec, context.Get());
-            if (FAILED(hr) || !composition_) return FAILED(hr) ? hr : E_FAIL;
-            hr = SetCompositionText(ec, commit, /*inputAttribute=*/false);
-            EndComposition(ec);
-            if (FAILED(hr)) return hr;
-        }
-        if (!preedit.empty()) {
-            if (!composition_) {
-                HRESULT hr = StartComposition(ec, context.Get());
+            if (!commit.empty()) {
+                HRESULT hr = composition_ ? S_OK : StartComposition(ec, context.Get());
                 if (FAILED(hr) || !composition_) return FAILED(hr) ? hr : E_FAIL;
+                hr = SetCompositionText(ec, commit, nullptr);
+                EndComposition(ec);
+                if (FAILED(hr)) return hr;
             }
-            HRESULT hr = SetCompositionText(ec, preedit, /*inputAttribute=*/true);
-            UpdateCandidateUI(ec, context.Get(), snap);
-            return hr;
-        }
-        if (composition_) {
-            // 組字清空（Esc 或退格到底）。
-            SetCompositionText(ec, L"", false);
-            EndComposition(ec);
-        }
-        if (candidateUi_) candidateUi_->End();
-        return S_OK;
-    });
+            if (!preedit.text.empty()) {
+                if (!composition_) {
+                    HRESULT hr = StartComposition(ec, context.Get());
+                    if (FAILED(hr) || !composition_) return FAILED(hr) ? hr : E_FAIL;
+                }
+                HRESULT hr = SetCompositionText(ec, preedit.text, &preedit);
+                UpdateCandidateUI(ec, context.Get(), snap, preedit.caret);
+                return hr;
+            }
+            if (composition_) {
+                // 組字清空（Esc 或退格到底）。
+                SetCompositionText(ec, L"", nullptr);
+                EndComposition(ec);
+            }
+            // 沒有組字區時仍可能有聯想詞。
+            UpdateCandidateUI(ec, context.Get(), snap, 0);
+            return S_OK;
+        },
+        allowAsync);
 }
 
-void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap) {
+void TextService::CommitPending(bool allowAsync) {
+    if (!engine_) return;
+    engine_->Flush();
+    if (compositionContext_) {
+        UpdateDocument(compositionContext_.Get(), allowAsync);
+    } else {
+        engine_->TakeCommit();  // 沒有組字區，沒有東西要送出。
+    }
+    if (candidateUi_) candidateUi_->End();
+}
+
+void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap,
+                                    size_t caret) {
     if (!candidateUi_) return;
-    if (snap.empty() || !composition_) {
+    if (snap.empty()) {
         candidateUi_->End();
         return;
     }
+    // 候選視窗放在游標處：組字區中游標前後的一個字；沒有組字區時用文件的選取範圍。
+    ComPtr<ITfRange> range;
+    if (composition_) {
+        ComPtr<ITfRange> whole;
+        if (SUCCEEDED(composition_->GetRange(&whole)) && whole && SUCCEEDED(whole->Clone(&range)) && range) {
+            LONG len = 0, moved = 0;
+            ComPtr<ITfRange> probe;
+            if (SUCCEEDED(whole->Clone(&probe)) && probe) {
+                probe->Collapse(ec, TF_ANCHOR_START);
+                probe->ShiftEnd(ec, LONG_MAX / 2, &len, nullptr);
+            }
+            const LONG c = static_cast<LONG>(caret);
+            const LONG start = c < len ? c : (c > 0 ? c - 1 : 0);
+            const LONG end = start < len ? start + 1 : start;
+            range->Collapse(ec, TF_ANCHOR_START);
+            range->ShiftEnd(ec, end, &moved, nullptr);
+            range->ShiftStart(ec, start, &moved, nullptr);
+        }
+    } else {
+        TF_SELECTION sel{};
+        ULONG fetched = 0;
+        if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1) {
+            range.Attach(sel.range);
+        }
+    }
+
     RECT rc{};
     bool haveRect = false;
     HWND wnd = nullptr;
     ComPtr<ITfContextView> view;
     if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
-        ComPtr<ITfRange> range;
         BOOL clipped = FALSE;
-        if (SUCCEEDED(composition_->GetRange(&range)) && range &&
-            SUCCEEDED(view->GetTextExt(ec, range.Get(), &rc, &clipped)) &&
+        if (range && SUCCEEDED(view->GetTextExt(ec, range.Get(), &rc, &clipped)) &&
             (rc.left | rc.top | rc.right | rc.bottom) != 0)
             haveRect = true;
         view->GetWnd(&wnd);
@@ -518,22 +587,6 @@ void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const Cand
         }
     }
     candidateUi_->Update(snap, ctx, haveRect ? &rc : nullptr, wnd);
-}
-
-void TextService::CancelComposition(bool allowAsync) {
-    if (candidateUi_) candidateUi_->End();
-    ComPtr<ITfContext> context = compositionContext_;
-    if (!context) return;
-    EditSession::Run(
-        context.Get(), clientId_, Self(),
-        [this, context](TfEditCookie ec) {
-            if (composition_ && compositionContext_.Get() == context.Get()) {
-                SetCompositionText(ec, L"", false);
-                EndComposition(ec);
-            }
-            return S_OK;
-        },
-        allowAsync);
 }
 
 HRESULT TextService::StartComposition(TfEditCookie ec, ITfContext* ctx) {
@@ -565,7 +618,7 @@ HRESULT TextService::StartComposition(TfEditCookie ec, ITfContext* ctx) {
 }
 
 HRESULT TextService::SetCompositionText(TfEditCookie ec, const std::wstring& text,
-                                        bool inputAttribute) {
+                                        const PreeditState* preedit) {
     if (!composition_ || !compositionContext_) return E_UNEXPECTED;
     ComPtr<ITfRange> range;
     HRESULT hr = composition_->GetRange(&range);
@@ -574,25 +627,48 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, const std::wstring& tex
     hr = range->SetText(ec, 0, text.c_str(), static_cast<LONG>(text.size()));
     if (FAILED(hr)) return hr;
 
+    // 從組字區開頭算起 [start, end) 的子範圍。
+    auto subRange = [&](size_t start, size_t end) {
+        ComPtr<ITfRange> r;
+        LONG moved = 0;
+        if (SUCCEEDED(range->Clone(&r)) && r) {
+            r->Collapse(ec, TF_ANCHOR_START);
+            r->ShiftEnd(ec, static_cast<LONG>(end), &moved, nullptr);
+            r->ShiftStart(ec, static_cast<LONG>(start), &moved, nullptr);
+        }
+        return r;
+    };
+
     ComPtr<ITfProperty> attr;
     if (SUCCEEDED(compositionContext_->GetProperty(GUID_PROP_ATTRIBUTE, &attr)) && attr) {
-        if (inputAttribute && inputAttrAtom_ != TF_INVALID_GUIDATOM && !text.empty()) {
-            VARIANT v;
-            VariantInit(&v);
-            v.vt = VT_I4;
-            v.lVal = static_cast<LONG>(inputAttrAtom_);
-            attr->SetValue(ec, range.Get(), &v);
-        } else {
-            attr->Clear(ec, range.Get());
+        attr->Clear(ec, range.Get());
+        if (preedit && !text.empty()) {
+            // 屬性相同的連續字元設成一段。
+            const size_t n = preedit->attrs.size() < text.size() ? preedit->attrs.size() : text.size();
+            size_t i = 0;
+            while (i < n) {
+                size_t j = i + 1;
+                while (j < n && preedit->attrs[j] == preedit->attrs[i]) ++j;
+                const uint8_t a = preedit->attrs[i];
+                if (a < ARRAYSIZE(attrAtoms_) && attrAtoms_[a] != TF_INVALID_GUIDATOM) {
+                    ComPtr<ITfRange> r = subRange(i, j);
+                    VARIANT v;
+                    VariantInit(&v);
+                    v.vt = VT_I4;
+                    v.lVal = static_cast<LONG>(attrAtoms_[a]);
+                    if (r) attr->SetValue(ec, r.Get(), &v);
+                }
+                i = j;
+            }
         }
     }
 
-    // 游標移到組字區尾端。
-    ComPtr<ITfRange> caret;
-    if (SUCCEEDED(range->Clone(&caret)) && caret) {
-        caret->Collapse(ec, TF_ANCHOR_END);
+    // 游標：組字區中引擎指定的位置；送出時在尾端。
+    const size_t caret = preedit ? (preedit->caret < text.size() ? preedit->caret : text.size()) : text.size();
+    ComPtr<ITfRange> caretRange = subRange(caret, caret);
+    if (caretRange) {
         TF_SELECTION sel{};
-        sel.range = caret.Get();
+        sel.range = caretRange.Get();
         sel.style.ase = TF_AE_NONE;
         sel.style.fInterimChar = FALSE;
         compositionContext_->SetSelection(ec, 1, &sel);
