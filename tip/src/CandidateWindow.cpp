@@ -33,6 +33,8 @@ constexpr float kFooterSize = 12.0f;
 constexpr float kFooterGap = 4.0f;
 constexpr float kMinWidth = 96.0f;
 constexpr float kOffsetFromText = 3.0f;
+constexpr UINT_PTR kNoticeTimer = 1;
+constexpr UINT kNoticeMs = 2500;
 
 D2D1_COLOR_F Rgb(BYTE r, BYTE g, BYTE b) { return D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f); }
 D2D1_COLOR_F FromColorRef(COLORREF c) { return Rgb(GetRValue(c), GetGValue(c), GetBValue(c)); }
@@ -305,6 +307,15 @@ void CandidateWindow::Layout() {
     measure(labelFormat_.Get(), L"9", &tmpW, &labelH);
     const float itemH = std::max(textH, labelH) + 2 * kItemPadV * s;
 
+    if (!snap_.notice.empty()) {
+        float nw = 0, nh = 0;
+        measure(footerFormat_.Get(), snap_.notice, &nw, &nh);
+        noticePos_ = D2D1::Point2F((kPadding + kItemPadH) * s, (kPadding + kItemPadV) * s);
+        size_.cx = static_cast<LONG>(std::ceil(noticePos_.x * 2 + nw));
+        size_.cy = static_cast<LONG>(std::ceil(noticePos_.y * 2 + nh));
+        return;
+    }
+
     float x = kPadding * s;
     const float y = kPadding * s;
     for (UINT i = 0; i < snap_.pageLen; ++i) {
@@ -361,6 +372,7 @@ void CandidateWindow::Paint() {
                           D2D1_DRAW_TEXT_OPTIONS_NONE);
     };
 
+    if (!snap_.notice.empty()) drawText(snap_.notice, footerFormat_.Get(), noticePos_, theme_.text);
     for (size_t i = 0; i < items_.size(); ++i) {
         const Item& it = items_[i];
         const bool hl = it.index == snap_.highlight;
@@ -417,8 +429,31 @@ void CandidateWindow::Reposition(const RECT& textRect, HWND owner) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void CandidateWindow::ShowNotice(const std::wstring& text, const RECT& textRect, HWND owner) {
+    CandidateSnapshot keep = (IsVisible() && snap_.notice.empty()) ? snap_ : CandidateSnapshot();
+    CandidateSnapshot snap;
+    snap.notice = text;
+    Show(snap, textRect, owner);
+    saved_ = std::move(keep);
+    if (hwnd_) SetTimer(hwnd_, kNoticeTimer, kNoticeMs, nullptr);
+}
+
+void CandidateWindow::DismissNotice() {
+    if (!hwnd_ || snap_.notice.empty()) return;
+    KillTimer(hwnd_, kNoticeTimer);
+    if (saved_.empty()) {
+        Hide();
+        return;
+    }
+    CandidateSnapshot snap = std::move(saved_);
+    saved_ = CandidateSnapshot();
+    Update(snap);
+}
+
 void CandidateWindow::Show(const CandidateSnapshot& snap, const RECT& textRect, HWND owner) {
     if (!EnsureWindow(owner)) return;
+    KillTimer(hwnd_, kNoticeTimer);
+    saved_ = CandidateSnapshot();
     const bool wasVisible = IsVisible();
     const std::wstring oldName = AccessibleName();
     snap_ = snap;
@@ -439,6 +474,8 @@ void CandidateWindow::Update(const CandidateSnapshot& snap) {
     if (!hwnd_ || !IsVisible()) return;
     RECT rc{};
     GetWindowRect(hwnd_, &rc);
+    KillTimer(hwnd_, kNoticeTimer);
+    saved_ = CandidateSnapshot();
     snap_ = snap;
     {
         DpiScope dpi;
@@ -451,6 +488,9 @@ void CandidateWindow::Update(const CandidateSnapshot& snap) {
 }
 
 void CandidateWindow::Hide() {
+    if (hwnd_) KillTimer(hwnd_, kNoticeTimer);
+    snap_.notice.clear();
+    saved_ = CandidateSnapshot();
     if (hwnd_ && IsVisible()) {
         ShowWindow(hwnd_, SW_HIDE);
         NotifyChange(EVENT_OBJECT_IME_HIDE);
@@ -460,6 +500,7 @@ void CandidateWindow::Hide() {
 bool CandidateWindow::IsVisible() const { return hwnd_ && IsWindowVisible(hwnd_); }
 
 std::wstring CandidateWindow::AccessibleName() const {
+    if (!snap_.notice.empty()) return snap_.notice;
     if (snap_.empty() || snap_.highlight >= snap_.items.size()) return L"候選字";
     std::wstring name = snap_.items[snap_.highlight];
     name += L"，第 " + std::to_wstring(snap_.highlight + 1) + L" 個，共 " +
@@ -514,6 +555,12 @@ LRESULT CandidateWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(hwnd_, &ps);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == kNoticeTimer) {
+            DismissNotice();
+            return 0;
+        }
+        break;
     case WM_LBUTTONUP: {
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
         int index = HitTest(pt);

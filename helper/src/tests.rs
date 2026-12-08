@@ -181,3 +181,33 @@ fn scores_from_different_processes_add_up_in_time_order() {
     store.transaction(|s| s.prune(t0() / 1000 + 400 * 86400)).unwrap();
     assert!(store.usage_rows().unwrap().is_empty());
 }
+
+#[test]
+fn manual_words_and_quick_choices_reach_the_snapshot() {
+    // 系統詞庫加上簡易碼表。
+    let c3 = vec![se("l", "中", 80888), se("mk", "天", 41410), se("su", "已", 9000), se("su", "己", 6000)];
+    let q3 = fangcang_core::derive::quick_chars(&c3);
+    let lex: Vec<(String, u32)> = c3.iter().map(|e| (e.text.clone(), e.freq)).collect();
+    let sys = Dict::from_bytes(&write(&[(TableId::Cangjie3, c3), (TableId::Quick3, q3)], &lex).unwrap()).unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .transaction(|s| {
+            s.apply(&Event::Word { ms: t0(), text: "天中".into() }, &sys)?;
+            s.apply(&Event::Pick { ms: t0(), table: 13, code: "su".into(), text: "己".into() }, &sys)
+        })
+        .unwrap();
+    let words = store.words().unwrap();
+    assert_eq!((words[0].text.as_str(), words[0].source.as_str()), ("天中", "manual"));
+    // 已有的詞再手動加一次：不改權重、取消刪除。
+    store.put_word("天中", 5000, "manual", 0).unwrap();
+    store.delete_word("天中").unwrap();
+    store.transaction(|s| s.apply(&Event::Word { ms: t0(), text: "天中".into() }, &sys)).unwrap();
+    assert_eq!(store.words().unwrap()[0].freq, 5000);
+
+    let snap = Dict::from_bytes(&crate::snapshot::build(&store, &sys, t0() / 1000).unwrap()).unwrap();
+    let texts = |t, c| snap.lookup(t, c).iter().map(|x| x.text.to_string()).collect::<Vec<_>>();
+    assert_eq!(texts(TableId::Words3R1, "mkll"), ["天中"]);
+    assert_eq!(texts(TableId::QuickWords3, "mkl"), ["天中"]);
+    assert_eq!(texts(TableId::LastChoiceQ3, "su"), ["己"]);
+    assert!(texts(TableId::LastChoice3, "su").is_empty());
+}

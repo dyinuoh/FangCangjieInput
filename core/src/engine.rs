@@ -25,6 +25,10 @@
 //! - 學到的東西寫成學習記錄（[`Engine::take_journal`]），由文字服務寫檔、方倉助手合併。
 //!   學習關閉或私密欄位（密碼）時什麼都不學、不記。
 //!
+//! 碼表（M3 之後）：倉頡三代（預設）、五代，或三五代並用（主碼表的字先、輔碼表的字補在後面，
+//! 詞碼只用主碼表算）。簡易（速成）模式下，單字碼是主碼表的首碼加尾碼，
+//! 詞是連打各字的簡易碼（最多 6 碼）。選取文字或組字區有字時，[`Engine::add_word`] 可手動加詞。
+//!
 //! 其他規則同 M1：沒在組字時標點輸出中文標點、`` ` `` 開啟符號選單；
 //! Shift+空白切換全半形；Ctrl、Alt 組合鍵一律放行；英文模式全部放行（全形時輸出全形）。
 //! 中英切換（單按 Shift）由文字服務偵測，呼叫 [`Engine::set_mode`]。
@@ -32,8 +36,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::fcd::{Dict, TableId};
-use crate::learn::{self, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
+use crate::fcd::{Dict, TableId, MAX_CODE_LEN};
+use crate::learn::{self, AddWord, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
 use crate::punct;
 use crate::radicals;
 use crate::wordcode::Rule;
@@ -118,6 +122,19 @@ impl Default for Mode {
     }
 }
 
+/// 碼表組合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tables {
+    /// 倉頡三代（預設）。
+    Cangjie3,
+    /// 倉頡五代。
+    Cangjie5,
+    /// 三代為主、五代為輔。
+    Main3Aux5,
+    /// 五代為主、三代為輔。
+    Main5Aux3,
+}
+
 /// 使用者可調的選項。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -131,11 +148,23 @@ pub struct Options {
     pub char_first: bool,
     /// 從使用者的選擇學習。
     pub learning: bool,
+    /// 碼表組合。
+    pub tables: Tables,
+    /// 簡易（速成）：單字碼為主碼表的首碼加尾碼。
+    pub quick: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { preedit: true, association: true, word_rule: Rule::FirstLast4, char_first: true, learning: true }
+        Options {
+            preedit: true,
+            association: true,
+            word_rule: Rule::FirstLast4,
+            char_first: true,
+            learning: true,
+            tables: Tables::Cangjie3,
+            quick: false,
+        }
     }
 }
 
@@ -246,7 +275,10 @@ enum Action {
 
 pub struct Engine {
     dict: Arc<Dict>,
+    /// 主碼表（倉頡三代或五代）。
     table: TableId,
+    /// 輔碼表（三五代並用時）。
+    aux: Option<TableId>,
     mode: Mode,
     opts: Options,
     code: String,
@@ -308,6 +340,7 @@ impl Engine {
         Engine {
             dict,
             table,
+            aux: None,
             mode: Mode::default(),
             opts: Options::default(),
             code: String::new(),
@@ -379,7 +412,7 @@ impl Engine {
     fn learn_pick(&mut self, code: &str, text: &str) {
         if self.learning() {
             let now = self.now();
-            let ev = self.user.pick(self.table, code, text, now);
+            let ev = self.user.pick(self.char_table(), code, text, now);
             self.record(ev);
         }
     }
@@ -398,7 +431,7 @@ impl Engine {
         if self.learning() && (learn::MIN_RUN..=learn::MAX_RUN).contains(&run.chars().count()) {
             let now = self.now();
             let dict = Arc::clone(&self.dict);
-            let ev = self.user.run(&dict, self.table, &run, now);
+            let ev = self.user.run(&dict, &run, now);
             self.record(ev);
         }
     }
@@ -433,14 +466,88 @@ impl Engine {
         self.table
     }
 
-    /// 切換主碼表；詞庫沒有這套碼表時回傳 false 並維持原設定。
+    /// 切換主碼表（不用輔碼表）；詞庫沒有這套碼表時回傳 false 並維持原設定。
     pub fn set_table(&mut self, table: TableId) -> bool {
         if !matches!(table, TableId::Cangjie3 | TableId::Cangjie5) || !self.dict.has_table(table) {
             return false;
         }
         self.table = table;
+        self.aux = None;
         self.refresh_candidates();
         true
+    }
+
+    /// 輔碼表（三五代並用時）。
+    pub fn aux_table(&self) -> Option<TableId> {
+        self.aux
+    }
+
+    /// 依選項定主、輔碼表；詞庫沒有五代碼表時只用三代。
+    fn apply_tables(&mut self) {
+        let has5 = self.dict.has_table(TableId::Cangjie5);
+        let has3 = self.dict.has_table(TableId::Cangjie3);
+        let (main, aux) = match self.opts.tables {
+            Tables::Cangjie3 => (TableId::Cangjie3, None),
+            Tables::Cangjie5 => (TableId::Cangjie5, None),
+            Tables::Main3Aux5 => (TableId::Cangjie3, Some(TableId::Cangjie5)),
+            Tables::Main5Aux3 => (TableId::Cangjie5, Some(TableId::Cangjie3)),
+        };
+        let usable = |t: TableId| if t == TableId::Cangjie5 { has5 } else { has3 };
+        if usable(main) {
+            self.table = main;
+            self.aux = aux.filter(|&a| usable(a));
+        } else {
+            self.table = if has3 { TableId::Cangjie3 } else { self.table };
+            self.aux = None;
+        }
+    }
+
+    /// 查單字的碼表：簡易模式時是主碼表的簡易版本。
+    fn char_table(&self) -> TableId {
+        let q = learn::quick_table(self.table);
+        if self.opts.quick && self.dict.has_table(q) {
+            q
+        } else {
+            self.table
+        }
+    }
+
+    fn quick_active(&self) -> bool {
+        self.char_table() != self.table
+    }
+
+    /// 輸入碼的長度上限：倉頡 5 碼、簡易 6 碼（連打詞的簡易碼）。
+    fn max_input(&self) -> usize {
+        if self.quick_active() {
+            MAX_CODE_LEN
+        } else {
+            MAX_INPUT_LEN
+        }
+    }
+
+    /// 組字區裡已選好的字（不含打到一半的碼）。
+    pub fn chosen_text(&self) -> String {
+        self.segments.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// 手動加詞（Ctrl+Alt+=）：text 為 None 時取組字區裡已選好的字。
+    /// 加入後在這個程式裡立刻可以用詞碼打出，並寫一筆學習記錄給方倉助手。
+    pub fn add_word(&mut self, text: Option<&str>) -> AddWord {
+        if self.private {
+            return AddWord::Private;
+        }
+        let word = match text {
+            Some(t) => t.trim().to_string(),
+            None => self.chosen_text(),
+        };
+        let now = self.now();
+        let dict = Arc::clone(&self.dict);
+        let (r, ev) = self.user.add_manual(&dict, &word, now);
+        self.record(ev);
+        if self.panel == Panel::Code {
+            self.refresh_candidates();
+        }
+        r
     }
 
     pub fn options(&self) -> Options {
@@ -449,7 +556,16 @@ impl Engine {
 
     /// 改選項。關掉組字區時，組字區裡的字立即送出。
     pub fn set_options(&mut self, opts: Options) {
+        let tables_changed = opts.tables != self.opts.tables || opts.quick != self.opts.quick;
         self.opts = opts;
+        if tables_changed {
+            self.apply_tables();
+            // 換碼表時打到一半的碼作廢（不同碼表的碼不通用）。
+            self.code.clear();
+            if self.panel == Panel::Code {
+                self.close_panel();
+            }
+        }
         if !opts.association && self.panel == Panel::Assoc {
             self.close_panel();
         }
@@ -461,7 +577,7 @@ impl Engine {
 
     /// 詞碼表：依主碼表與構詞規則。
     fn words_table(&self) -> TableId {
-        learn::words_table(self.table, self.opts.word_rule)
+        learn::words_table(self.char_table(), self.opts.word_rule)
     }
 
     pub fn mode(&self) -> Mode {
@@ -578,6 +694,11 @@ impl Engine {
     pub fn candidate_comment(&self, index: usize) -> String {
         match self.candidates().get(index) {
             Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
+            // 簡易模式：單字顯示完整倉頡碼的字根，方便學全碼。
+            Some(c) if self.quick_active() && c.kind == CandidateKind::Char => {
+                let full = self.dict.codes_of(self.table, &c.text);
+                full.first().map_or_else(|| radicals::to_radicals(&c.code), |f| radicals::to_radicals(f))
+            }
             Some(c) => radicals::to_radicals(&c.code),
             None => String::new(),
         }
@@ -637,11 +758,21 @@ impl Engine {
     /// 一個碼的候選：單字全碼、詞碼完全符合、前綴補全三層（萬用字元時只有前兩層）。
     fn code_candidates(&self, code: &str) -> Vec<CandidateItem> {
         let wt = self.words_table();
+        let ct = self.char_table();
+        // 輔碼表（三五代並用、非簡易時）的字補在主碼表的字後面。
+        let aux = self.aux.filter(|_| !self.quick_active());
         let item = |text: &str, code: String, kind, freq| CandidateItem { text: text.to_string(), code, kind, freq };
         let mut out: Vec<CandidateItem> = Vec::new();
         if code.chars().any(is_wildcard) {
-            for m in self.dict.search(self.table, code, MAX_WILDCARD_RESULTS) {
+            for m in self.dict.search(ct, code, MAX_WILDCARD_RESULTS) {
                 out.push(item(m.text, m.code, CandidateKind::Char, m.freq));
+            }
+            if let Some(a) = aux {
+                for m in self.dict.search(a, code, MAX_WILDCARD_RESULTS) {
+                    if out.len() < MAX_WILDCARD_RESULTS && !out.iter().any(|c| c.text == m.text) {
+                        out.push(item(m.text, m.code, CandidateKind::Char, m.freq));
+                    }
+                }
             }
             for m in self.dict.search(wt, code, PAGE_SIZE * 5) {
                 if !out.iter().any(|c| c.text == m.text) {
@@ -652,10 +783,11 @@ impl Engine {
         }
         let chars: Vec<CandidateItem> = self
             .dict
-            .lookup(self.table, code)
+            .lookup(ct, code)
             .into_iter()
             .map(|c| item(c.text, code.to_string(), CandidateKind::Char, c.freq))
             .collect();
+        let mut aux_texts: Vec<String> = Vec::new();
         let words: Vec<CandidateItem> = self
             .dict
             .lookup(wt, code)
@@ -663,6 +795,14 @@ impl Engine {
             .map(|c| item(c.text, code.to_string(), CandidateKind::Word, c.freq))
             .collect();
         out.extend(chars);
+        if let Some(a) = aux {
+            for c in self.dict.lookup(a, code) {
+                if !out.iter().any(|x| x.text == c.text) {
+                    aux_texts.push(c.text.to_string());
+                    out.push(item(c.text, code.to_string(), CandidateKind::Char, c.freq));
+                }
+            }
+        }
         for w in words {
             if !out.iter().any(|c| c.text == w.text) {
                 out.push(w);
@@ -673,20 +813,30 @@ impl Engine {
                 out.push(item(&text, code.to_string(), CandidateKind::Word, freq));
             }
         }
-        // 排序：分數 = ln(頻率) + 學習加成。「單字全碼優先」時沒學過的詞排在字後面。
+        // 排序：分數 = ln(頻率) + 學習加成。「單字全碼優先」時沒學過的詞排在字後面；
+        // 輔碼表的字（沒學過時）排在主碼表的字後面。
         let now = self.now();
         let mut keyed: Vec<(u8, f64, CandidateItem)> = out
             .into_iter()
             .map(|c| {
                 let u = self.user.usage(&c.text, now);
-                let tier = u8::from(self.opts.char_first && c.kind == CandidateKind::Word && u < 0.05);
+                let learned = u >= 0.05;
+                let tier = if learned {
+                    0
+                } else if aux_texts.contains(&c.text) {
+                    1
+                } else if self.opts.char_first && c.kind == CandidateKind::Word {
+                    2
+                } else {
+                    0
+                };
                 (tier, (c.freq as f64 + 1.0).ln() + USAGE_WEIGHT * u, c)
             })
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
         out = keyed.into_iter().map(|(_, _, c)| c).collect();
         // 這個碼上次選的字排第一。
-        if let Some(t) = self.user.last_choice(self.table, code) {
+        if let Some(t) = self.user.last_choice(ct, code) {
             if let Some(pos) = out.iter().position(|c| c.text == t) {
                 let c = out.remove(pos);
                 out.insert(0, c);
@@ -1048,7 +1198,7 @@ impl Engine {
                 }
             }
             Key::Char(c) if c.is_ascii_lowercase() || is_wildcard(c) => {
-                if self.code.len() < MAX_INPUT_LEN {
+                if self.code.len() < self.max_input() {
                     Action::AppendCode(c)
                 } else {
                     Action::Ignore
@@ -2057,6 +2207,7 @@ mod tests {
                     Event::Pick { code, text, .. } => format!("p {code} {text}"),
                     Event::Follow { prev, next, .. } => format!("f {prev} {next}"),
                     Event::Run { text, .. } => format!("r {text}"),
+                    Event::Word { text, .. } => format!("w {text}"),
                 }
             })
             .collect()
@@ -2276,5 +2427,132 @@ mod tests {
         e.set_user_dict(None);
         type_str(&mut e, "llmk");
         assert!(texts(&e).is_empty());
+    }
+
+    // ---- 碼表組合、簡易、手動加詞 ----
+
+    fn with_opts(e: &mut Engine, f: impl FnOnce(&mut Options)) {
+        let mut o = e.options();
+        f(&mut o);
+        e.set_options(o);
+    }
+
+    #[test]
+    fn quick_mode_uses_first_and_last_codes() {
+        let mut e = m2();
+        type_str(&mut e, "hi");
+        assert!(texts(&e).is_empty(), "倉頡模式沒有 hi");
+        clear(&mut e);
+        with_opts(&mut e, |o| o.quick = true);
+        type_str(&mut e, "hi");
+        assert_eq!(texts(&e), ["我"]);
+        assert_eq!(e.candidate_comment(0), "竹手戈", "提示完整倉頡碼");
+        clear(&mut e);
+        type_str(&mut e, "lyk");
+        assert_eq!(texts(&e), ["中文"], "簡易詞碼：l + yk");
+        clear(&mut e);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已", "己", "巳"]);
+        clear(&mut e);
+        // 最多 6 碼。
+        type_str(&mut e, "abcdefg");
+        assert_eq!(e.code(), "abcdef");
+        clear(&mut e);
+        // 自動挑字在簡易模式一樣有效：自 = hu。
+        type_str(&mut e, "hu");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        assert_eq!(e.preedit(), "自己");
+    }
+
+    #[test]
+    fn table_combinations() {
+        let mut e = m2();
+        with_opts(&mut e, |o| o.tables = Tables::Cangjie5);
+        assert_eq!(e.table(), TableId::Cangjie5);
+        type_str(&mut e, "su");
+        assert!(texts(&e).is_empty());
+        clear(&mut e);
+        type_str(&mut e, "bbb");
+        assert_eq!(texts(&e), ["骨"]);
+        clear(&mut e);
+
+        with_opts(&mut e, |o| o.tables = Tables::Main3Aux5);
+        assert_eq!((e.table(), e.aux_table()), (TableId::Cangjie3, Some(TableId::Cangjie5)));
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已", "己", "巳"]);
+        clear(&mut e);
+        type_str(&mut e, "bbb");
+        assert_eq!(texts(&e), ["骨"], "輔碼表補上五代才有的碼");
+        clear(&mut e);
+        type_str(&mut e, "l");
+        assert_eq!(texts(&e), ["中"], "兩套碼表相同的字只列一次");
+        clear(&mut e);
+
+        with_opts(&mut e, |o| o.tables = Tables::Main5Aux3);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已", "己", "巳"], "五代沒有的碼由三代補上");
+        clear(&mut e);
+        type_str(&mut e, "sv");
+        assert_eq!(texts(&e), ["己"]);
+        clear(&mut e);
+        // 詞碼只用主碼表（五代沒有詞碼表）。
+        type_str(&mut e, "llyk");
+        assert!(!texts(&e).contains(&"中文"));
+    }
+
+    #[test]
+    fn missing_cangjie5_falls_back_to_cangjie3() {
+        use crate::fcd::{write, SourceEntry};
+        let d = write(&[(TableId::Cangjie3, vec![SourceEntry { code: "su".into(), text: "已".into(), freq: 1 }])], &[])
+            .unwrap();
+        let mut e = Engine::new(Arc::new(Dict::from_bytes(&d).unwrap()));
+        e.set_options(Options { tables: Tables::Main5Aux3, quick: true, ..Options::default() });
+        assert_eq!((e.table(), e.aux_table()), (TableId::Cangjie3, None));
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已"], "沒有簡易碼表時用倉頡碼");
+    }
+
+    #[test]
+    fn quick_picks_are_learned_separately() {
+        let (mut e, _t) = learner();
+        with_opts(&mut e, |o| o.quick = true);
+        type_str(&mut e, "su");
+        key(&mut e, Key::Char('3'));
+        assert!(e.journal().contains("\tp\t13\tsu\t巳\n"), "{}", e.journal());
+        clear(&mut e);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e)[0], "巳");
+        clear(&mut e);
+        with_opts(&mut e, |o| o.quick = false);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e)[0], "已", "倉頡的上次選擇另外記");
+    }
+
+    #[test]
+    fn manual_add_word() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "l");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        assert_eq!(e.add_word(None), AddWord::Added);
+        assert!(e.journal().contains("\tw\t中天\n"));
+        clear(&mut e);
+        type_str(&mut e, "llmk");
+        assert_eq!(texts(&e), ["中天"]);
+        clear(&mut e);
+        with_opts(&mut e, |o| o.quick = true);
+        type_str(&mut e, "lmk");
+        assert_eq!(texts(&e), ["中天"], "簡易詞碼也有");
+        clear(&mut e);
+        assert_eq!(e.add_word(Some("中文")), AddWord::Exists);
+        assert_eq!(e.add_word(Some("中")), AddWord::Invalid);
+        assert_eq!(e.add_word(Some("中a")), AddWord::Invalid);
+        e.set_private(true);
+        assert_eq!(e.add_word(Some("天中")), AddWord::Private);
     }
 }

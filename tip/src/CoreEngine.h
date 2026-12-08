@@ -20,6 +20,7 @@ struct CandidateSnapshot {
     UINT pageLen = 0;
     UINT pageSize = 9;
     std::wstring highlightComment;    // 反白字的倉頡字根
+    std::wstring notice;              // 提示訊息（例如手動加詞的結果）；有值時只顯示這一行
 
     bool empty() const { return items.empty(); }
     UINT pageCount() const {
@@ -60,6 +61,10 @@ public:
     PreeditState PreeditDetail() const;
     // 取出並清空待送出的文字。
     std::wstring TakeCommit();
+    // 組字區裡已選好的字（不含打到一半的碼）。
+    std::wstring ChosenText() const;
+    // 手動加詞；回傳 FC_ADD_WORD_*。
+    int AddWord(const std::wstring& text) noexcept;
 
     CandidateSnapshot Candidates() const;
     bool SelectCandidate(size_t index) noexcept;

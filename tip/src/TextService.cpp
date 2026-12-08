@@ -264,10 +264,22 @@ bool TextService::KeyboardOpen() const {
     return open != 0;
 }
 
+namespace {
+// Ctrl+Alt+=（不含 Shift）：手動加詞。
+bool IsAddWordKey(WPARAM vk) {
+    return vk == VK_OEM_PLUS && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) &&
+           !(GetKeyState(VK_SHIFT) & 0x8000);
+}
+}  // namespace
+
 STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
     FC_COM_GUARD_BEGIN
+    if (engine_ && KeyboardOpen() && IsAddWordKey(wParam)) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
     if (wParam == VK_SHIFT) {
         shiftAlone_ = !CtrlOrAltDown();
         return S_OK;
@@ -290,6 +302,13 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
     FC_COM_GUARD_BEGIN
+    // 手動加詞的提示：按任何鍵就收掉。
+    if (candidateUi_ && candidateUi_->window().IsNotice()) candidateUi_->window().DismissNotice();
+    if (engine_ && pic && KeyboardOpen() && IsAddWordKey(wParam)) {
+        *pfEaten = TRUE;
+        AddWord(pic);
+        return S_OK;
+    }
     if (wParam == VK_SHIFT) {
         shiftAlone_ = !CtrlOrAltDown();
         return S_OK;
@@ -604,32 +623,93 @@ void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const Cand
     }
 
     RECT rc{};
-    bool haveRect = false;
     HWND wnd = nullptr;
+    bool haveRect = CaretRect(ec, ctx, range.Get(), &rc, &wnd);
+    if (!haveRect && !candidateUi_->IsShownByUs()) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        rc = RECT{pt.x, pt.y, pt.x, pt.y + 16};
+        haveRect = true;
+    }
+    candidateUi_->Update(snap, ctx, haveRect ? &rc : nullptr, wnd);
+}
+
+bool TextService::CaretRect(TfEditCookie ec, ITfContext* ctx, ITfRange* range, RECT* rc, HWND* wnd) {
+    bool haveRect = false;
+    *wnd = nullptr;
     ComPtr<ITfContextView> view;
     if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
         BOOL clipped = FALSE;
-        if (range && SUCCEEDED(view->GetTextExt(ec, range.Get(), &rc, &clipped)) &&
-            (rc.left | rc.top | rc.right | rc.bottom) != 0)
+        if (range && SUCCEEDED(view->GetTextExt(ec, range, rc, &clipped)) &&
+            (rc->left | rc->top | rc->right | rc->bottom) != 0)
             haveRect = true;
-        view->GetWnd(&wnd);
+        view->GetWnd(wnd);
     }
-    if (!wnd) wnd = GetFocus();
+    if (!*wnd) *wnd = GetFocus();
     if (!haveRect) {
         // 應用程式還沒排版好（TS_E_NOLAYOUT）時，退而求其次用系統游標位置。
         GUITHREADINFO gti{sizeof(gti)};
         if (GetGUIThreadInfo(0, &gti) && gti.hwndCaret) {
-            rc = gti.rcCaret;
-            MapWindowPoints(gti.hwndCaret, nullptr, reinterpret_cast<POINT*>(&rc), 2);
-            haveRect = true;
-        } else if (!candidateUi_->IsShownByUs()) {
-            POINT pt{};
-            GetCursorPos(&pt);
-            rc = RECT{pt.x, pt.y, pt.x, pt.y + 16};
+            *rc = gti.rcCaret;
+            MapWindowPoints(gti.hwndCaret, nullptr, reinterpret_cast<POINT*>(rc), 2);
             haveRect = true;
         }
     }
-    candidateUi_->Update(snap, ctx, haveRect ? &rc : nullptr, wnd);
+    return haveRect;
+}
+
+void TextService::AddWord(ITfContext* ctx) {
+    if (!engine_) return;
+    std::wstring word = engine_->ChosenText();
+    RECT rc{};
+    HWND wnd = nullptr;
+    bool haveRect = false;
+    const bool fromPreedit = !word.empty();
+    EditSession::Run(
+        ctx, clientId_, Self(),
+        [&](TfEditCookie ec) -> HRESULT {
+            ComPtr<ITfRange> range;
+            if (composition_) {
+                composition_->GetRange(&range);
+            } else {
+                TF_SELECTION sel{};
+                ULONG fetched = 0;
+                if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched == 1)
+                    range.Attach(sel.range);
+                // 選取的文字最多讀 16 個 UTF-16 單位（詞最長 8 字）。
+                wchar_t buf[17];
+                ULONG n = 0;
+                if (!fromPreedit && range && SUCCEEDED(range->GetText(ec, 0, buf, 16, &n))) word.assign(buf, n);
+            }
+            haveRect = CaretRect(ec, ctx, range.Get(), &rc, &wnd);
+            return S_OK;
+        },
+        /*allowAsync=*/false);
+
+    std::wstring msg;
+    switch (engine_->AddWord(word)) {
+    case FC_ADD_WORD_ADDED:
+        msg = L"已加入使用者詞「" + word + L"」";
+        break;
+    case FC_ADD_WORD_EXISTS:
+        msg = L"詞庫裡已經有「" + word + L"」";
+        break;
+    case FC_ADD_WORD_PRIVATE:
+        msg = L"密碼欄位不能加詞";
+        break;
+    default:
+        msg = word.empty() ? L"加詞：先選取 2～8 個中文字，再按 Ctrl+Alt+="
+                           : L"「" + word + L"」不是 2～8 個中文字，無法加詞";
+        break;
+    }
+    engine_->SaveJournal();
+    if (!candidateUi_) return;
+    if (!haveRect) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        rc = RECT{pt.x, pt.y, pt.x, pt.y + 16};
+    }
+    candidateUi_->window().ShowNotice(msg, rc, wnd);
 }
 
 HRESULT TextService::StartComposition(TfEditCookie ec, ITfContext* ctx) {

@@ -37,6 +37,11 @@ public:
     void Update(const CandidateSnapshot& snap);
     void Hide();
     bool IsVisible() const;
+    // 在 textRect 附近顯示一行提示，幾秒後自動消失。
+    void ShowNotice(const std::wstring& text, const RECT& textRect, HWND owner);
+    bool IsNotice() const { return !snap_.notice.empty(); }
+    // 收掉提示：原本顯示著候選時恢復候選，否則隱藏。
+    void DismissNotice();
     HWND hwnd() const { return hwnd_; }
 
     // 滑鼠點選候選時呼叫，參數為絕對位置。
@@ -82,6 +87,8 @@ private:
     D2D1_RECT_F footerLine_{};
     bool hasFooter_ = false;
     std::wstring pageText_;
+    D2D1_POINT_2F noticePos_{};
+    CandidateSnapshot saved_;  // 顯示提示前的候選，提示收掉後恢復
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;

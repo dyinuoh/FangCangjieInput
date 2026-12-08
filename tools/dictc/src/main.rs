@@ -9,7 +9,7 @@
 //!     從小麥注音 phrase.occ 取出兩字以上、全為漢字且次數大於 0 的詞，寫成 `詞<Tab>頻率`。
 //! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--words data/words.tsv] -o system.fcd
 //!     把碼表與詞表編成 system.fcd：單字碼表、依兩種構詞規則算出的詞碼表、字詞頻率表。
-//! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2]
+//! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5]
 //!     查碼，檢查編譯結果用。
 //! dictc type <system.fcd> "<碼> <碼> …"
 //!     模擬在組字區逐段打碼、按空白，印出組字區與聯想詞，檢查自動挑字用。
@@ -20,7 +20,8 @@ use std::fs;
 use std::process::ExitCode;
 
 use fangcang_core::fcd::{self, SourceEntry, TableId};
-use fangcang_core::wordcode::{word_code, Rule};
+use fangcang_core::derive::{quick_chars, CharCodes};
+use fangcang_core::learn::quick_table;
 use fangcang_core::Dict;
 
 type Result<T> = std::result::Result<T, String>;
@@ -29,7 +30,7 @@ fn usage() -> String {
     "用法：\n  dictc import-ibus <ibus 碼表.txt> [--freq phrase.occ] -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
      dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--words <words.tsv>] -o <system.fcd>\n  \
-     dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2]
+     dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5]
        dictc type <system.fcd> \"<碼> <碼> …\""
         .to_string()
 }
@@ -177,56 +178,6 @@ fn read_words(path: &str) -> Result<Vec<(String, u32)>> {
 }
 
 /// 每個字最多取幾個碼、每個詞最多產生幾組詞碼（多碼字的組合）。
-const MAX_CODES_PER_CHAR: usize = 2;
-const MAX_CODES_PER_WORD: usize = 4;
-
-/// 依單字碼表算出每個詞的詞碼。有字查不到碼的詞略過，回傳略過的數量。
-fn word_tables(
-    chars: &[SourceEntry],
-    words: &[(String, u32)],
-) -> (Vec<SourceEntry>, Vec<SourceEntry>, usize) {
-    // 每個字的碼：頻率高（即該字最常用的寫法）、碼短的先。
-    let mut codes: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in chars {
-        codes.entry(e.text.as_str()).or_default().push(e.code.as_str());
-    }
-    for v in codes.values_mut() {
-        v.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-        v.dedup();
-        v.truncate(MAX_CODES_PER_CHAR);
-    }
-    let (mut r1, mut r2, mut skipped) = (Vec::new(), Vec::new(), 0);
-    let mut buf = [0u8; 4];
-    'word: for (w, f) in words {
-        let mut combos: Vec<Vec<&str>> = vec![Vec::new()];
-        for c in w.chars() {
-            let Some(cs) = codes.get(&*c.encode_utf8(&mut buf)) else {
-                skipped += 1;
-                continue 'word;
-            };
-            let mut next = Vec::new();
-            for combo in &combos {
-                for &code in cs {
-                    if next.len() < MAX_CODES_PER_WORD {
-                        let mut v = combo.clone();
-                        v.push(code);
-                        next.push(v);
-                    }
-                }
-            }
-            combos = next;
-        }
-        for combo in &combos {
-            for (rule, out) in [(Rule::FirstLast4, &mut r1), (Rule::Rime5, &mut r2)] {
-                if let Some(code) = word_code(combo, rule) {
-                    out.push(SourceEntry { code, text: w.clone(), freq: *f });
-                }
-            }
-        }
-    }
-    (r1, r2, skipped)
-}
-
 /// 讀 `碼<Tab>字<Tab>頻率` 檔；# 開頭與空行略過。
 fn read_tsv(path: &str) -> Result<Vec<SourceEntry>> {
     let mut v = Vec::new();
@@ -257,21 +208,23 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
     };
     let mut tables = Vec::new();
     let mut lexicon: Vec<(String, u32)> = Vec::new();
-    for (name, id, w1, w2) in [
-        ("cangjie3", TableId::Cangjie3, TableId::Words3R1, TableId::Words3R2),
-        ("cangjie5", TableId::Cangjie5, TableId::Words5R1, TableId::Words5R2),
-    ] {
+    for (name, id) in [("cangjie3", TableId::Cangjie3), ("cangjie5", TableId::Cangjie5)] {
         let Some(p) = opts.get(name) else { continue };
         let chars = read_tsv(p)?;
+        // 簡易（速成）：首碼加尾碼。
+        let quick = quick_chars(&chars);
+        // 同一個字在兩套碼表都有時，寫入時只留頻率最高的一筆。
         lexicon.extend(chars.iter().map(|e| (e.text.clone(), e.freq)));
         if !words.is_empty() {
-            let (r1, r2, skipped) = word_tables(&chars, &words);
-            if skipped > 0 {
-                eprintln!("{name}：{skipped} 個詞有字查不到碼，略過");
+            for (table, src) in [(id, &chars), (quick_table(id), &quick)] {
+                let (wt, skipped) = CharCodes::from_entries(table, src).word_tables(&words);
+                if skipped > 0 && table == id {
+                    eprintln!("{name}：{skipped} 個詞有字查不到碼，略過");
+                }
+                tables.extend(wt);
             }
-            tables.push((w1, r1));
-            tables.push((w2, r2));
         }
+        tables.push((quick_table(id), quick));
         tables.push((id, chars));
     }
     if tables.is_empty() {
@@ -302,6 +255,12 @@ fn lookup(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
         Some("5") => TableId::Cangjie5,
         Some("w1") => TableId::Words3R1,
         Some("w2") => TableId::Words3R2,
+        Some("w51") => TableId::Words5R1,
+        Some("w52") => TableId::Words5R2,
+        Some("q") => TableId::Quick3,
+        Some("q5") => TableId::Quick5,
+        Some("qw") => TableId::QuickWords3,
+        Some("qw5") => TableId::QuickWords5,
         Some(t) => return Err(format!("未知的碼表 {t}")),
     };
     let cands = dict.lookup(table, code);
@@ -388,7 +347,10 @@ mod tests {
         let se = |c: &str, t: &str| SourceEntry { code: c.into(), text: t.into(), freq: 1 };
         let chars = [se("hqi", "我"), se("oan", "們"), se("mbwu", "電"), se("bvvw", "腦")];
         let words = [("我們".to_string(), 10), ("電腦".to_string(), 5), ("電車".to_string(), 1)];
-        let (r1, r2, skipped) = word_tables(&chars, &words);
+        let (tables, skipped) = CharCodes::from_entries(TableId::Cangjie3, &chars).word_tables(&words);
+        let ids: Vec<TableId> = tables.iter().map(|(t, _)| *t).collect();
+        assert_eq!(ids, [TableId::Words3R1, TableId::Words3R2]);
+        let (r1, r2) = (&tables[0].1, &tables[1].1);
         let codes = |v: &[SourceEntry]| v.iter().map(|e| (e.code.clone(), e.text.clone())).collect::<Vec<_>>();
         assert_eq!(codes(&r1), [("hion".into(), "我們".into()), ("mubw".into(), "電腦".into())]);
         assert_eq!(codes(&r2), [("hioan".into(), "我們".into()), ("mubvw".into(), "電腦".into())]);

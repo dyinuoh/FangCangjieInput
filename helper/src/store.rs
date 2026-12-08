@@ -138,7 +138,24 @@ impl Store {
                     .map_err(err)?;
             }
             Event::Run { text, .. } => self.apply_run(text, at, system)?,
+            Event::Word { text, .. } => self.apply_manual(text, at, system)?,
         }
+        Ok(())
+    }
+
+    /// 手動加詞（Ctrl+Alt+=）：系統詞略過；已有的使用者詞只取消「已刪除」，不改權重。
+    fn apply_manual(&self, text: &str, at: u64, system: &Dict) -> Result<()> {
+        if system.word_freq(text).is_some() {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "INSERT INTO words(text, freq, source, created, blocked) VALUES(?1, ?2, 'manual', ?3, 0)
+                 ON CONFLICT(text) DO UPDATE SET blocked = 0",
+                params![text, USER_WORD_FREQ, at as i64],
+            )
+            .map_err(err)?;
+        self.conn.execute("DELETE FROM runs WHERE text = ?1", params![text]).map_err(err)?;
         Ok(())
     }
 

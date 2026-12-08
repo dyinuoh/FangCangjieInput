@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 4u
+#define FC_ABI_VERSION 5u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -47,6 +47,14 @@ extern "C" {
 #define FC_OPT_WORD_RULE   3u  /* 構詞規則：1 = 首尾四碼（預設）、2 = RIME 五碼構詞 */
 #define FC_OPT_CHAR_FIRST  4u  /* 單字全碼優先：1 = 開（預設） */
 #define FC_OPT_LEARNING    5u  /* 從使用者的選擇學習：1 = 開（預設） */
+#define FC_OPT_TABLES      6u  /* 碼表：1 = 三代（預設）、2 = 五代、3 = 三代主五代輔、4 = 五代主三代輔 */
+#define FC_OPT_QUICK       7u  /* 簡易（速成）：1 = 開 */
+
+/* fc_engine_add_word 的結果 */
+#define FC_ADD_WORD_INVALID 0  /* 不是 2～8 個漢字 */
+#define FC_ADD_WORD_ADDED   1
+#define FC_ADD_WORD_EXISTS  2  /* 本來就有這個詞 */
+#define FC_ADD_WORD_PRIVATE 3  /* 私密欄位，不加 */
 
 /* fc_engine_preedit_attrs 的值 */
 #define FC_ATTR_INPUT     0u  /* 正在打的字根 */
@@ -110,6 +118,11 @@ void fc_engine_set_user_dict(FcEngine *engine, const FcDict *dict);
 
 /* 私密欄位（例如密碼）：1 = 不學習、不寫學習記錄。 */
 void fc_engine_set_private(FcEngine *engine, int32_t private_field);
+
+/* 組字區裡已選好的字（不含打到一半的碼）；回傳完整長度（UTF-16 單位），最多寫 cap 個。 */
+size_t fc_engine_chosen_text(const FcEngine *engine, uint16_t *buf, size_t cap);
+/* 手動加詞：text 為 UTF-16（len 個單位）；NULL 或 len = 0 時取組字區裡已選好的字。回傳 FC_ADD_WORD_*。 */
+int32_t fc_engine_add_word(FcEngine *engine, const uint16_t *text, size_t len);
 
 /* 取走累積的學習記錄（UTF-8，每筆一行，以換行結尾），回傳位元組數。
    cap 小於全長時不寫入也不取走（可先以 cap = 0 取得長度）；否則寫入並清空。 */

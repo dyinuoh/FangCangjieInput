@@ -11,12 +11,13 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::engine::{Engine, Key, KeyInput, Mode, Options, PAGE_SIZE};
+use crate::engine::{Engine, Key, KeyInput, Mode, Options, Tables, PAGE_SIZE};
+use crate::learn::AddWord;
 use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 4;
+pub const FC_ABI_VERSION: u32 = 5;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -49,6 +50,16 @@ pub const FC_OPT_WORD_RULE: u32 = 3;
 pub const FC_OPT_CHAR_FIRST: u32 = 4;
 /// 從使用者的選擇學習：1 = 開（預設）。
 pub const FC_OPT_LEARNING: u32 = 5;
+/// 碼表組合：1 = 三代（預設）、2 = 五代、3 = 三代主五代輔、4 = 五代主三代輔。
+pub const FC_OPT_TABLES: u32 = 6;
+/// 簡易（速成）：1 = 開。
+pub const FC_OPT_QUICK: u32 = 7;
+
+/// fc_engine_add_word 的結果。
+pub const FC_ADD_WORD_INVALID: i32 = 0;
+pub const FC_ADD_WORD_ADDED: i32 = 1;
+pub const FC_ADD_WORD_EXISTS: i32 = 2;
+pub const FC_ADD_WORD_PRIVATE: i32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -266,6 +277,16 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
             }
             FC_OPT_CHAR_FIRST => o.char_first = value != 0,
             FC_OPT_LEARNING => o.learning = value != 0,
+            FC_OPT_TABLES => {
+                o.tables = match value {
+                    1 => Tables::Cangjie3,
+                    2 => Tables::Cangjie5,
+                    3 => Tables::Main3Aux5,
+                    4 => Tables::Main5Aux3,
+                    _ => return 0,
+                }
+            }
+            FC_OPT_QUICK => o.quick = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
@@ -355,6 +376,33 @@ pub unsafe extern "C" fn fc_engine_set_private(engine: *mut FcEngine, private: i
     })
 }
 
+/// 手動加詞（Ctrl+Alt+=）：`text` 為 UTF-16（`len` 個單位）；NULL 或 len = 0 時取組字區裡已選好的字。
+/// 回傳 FC_ADD_WORD_*。
+///
+/// # Safety
+/// `text` 須指向至少 `len` 個 u16，或為 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_add_word(engine: *mut FcEngine, text: *const u16, len: usize) -> i32 {
+    guard(FC_ADD_WORD_INVALID, || {
+        let Some(e) = engine.as_mut() else { return FC_ADD_WORD_INVALID };
+        let owned = if text.is_null() || len == 0 {
+            None
+        } else {
+            // SAFETY: 呼叫端保證 text 指向 len 個 u16。
+            match String::from_utf16(std::slice::from_raw_parts(text, len)) {
+                Ok(s) => Some(s),
+                Err(_) => return FC_ADD_WORD_INVALID,
+            }
+        };
+        match e.0.add_word(owned.as_deref()) {
+            AddWord::Added => FC_ADD_WORD_ADDED,
+            AddWord::Exists => FC_ADD_WORD_EXISTS,
+            AddWord::Invalid => FC_ADD_WORD_INVALID,
+            AddWord::Private => FC_ADD_WORD_PRIVATE,
+        }
+    })
+}
+
 /// 取走累積的學習記錄（UTF-8，每筆一行，以換行結尾）。回傳位元組數。
 /// `cap` 小於全長時不寫入也不取走（呼叫端可先以 cap = 0 取得長度）；否則寫入並清空。
 ///
@@ -417,6 +465,15 @@ pub unsafe extern "C" fn fc_engine_is_association(engine: *const FcEngine) -> i3
 #[no_mangle]
 pub unsafe extern "C" fn fc_engine_preedit(engine: *const FcEngine, buf: *mut u16, cap: usize) -> usize {
     guard(0, || engine.as_ref().map_or(0, |e| write_utf16(&e.0.preedit(), buf, cap)))
+}
+
+/// 組字區裡已選好的字（不含打到一半的碼），手動加詞用。
+///
+/// # Safety
+/// 同 fc_engine_preedit。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_chosen_text(engine: *const FcEngine, buf: *mut u16, cap: usize) -> usize {
+    guard(0, || engine.as_ref().map_or(0, |e| write_utf16(&e.0.chosen_text(), buf, cap)))
 }
 
 /// 待送出的文字。讀完後呼叫 fc_engine_clear_commit。
@@ -680,6 +737,16 @@ mod tests {
             pick_second(e);
             assert_eq!(fc_engine_take_journal(e, std::ptr::null_mut(), 0), 0);
             fc_engine_set_private(e, 0);
+            // 手動加詞。
+            let w: Vec<u16> = "中己".encode_utf16().collect();
+            assert_eq!(fc_engine_add_word(e, w.as_ptr(), w.len()), FC_ADD_WORD_ADDED);
+            assert_eq!(fc_engine_add_word(e, w.as_ptr(), w.len()), FC_ADD_WORD_EXISTS);
+            assert_eq!(fc_engine_add_word(e, std::ptr::null(), 0), FC_ADD_WORD_INVALID, "組字區是空的");
+            assert_eq!(fc_engine_add_word(std::ptr::null_mut(), w.as_ptr(), w.len()), FC_ADD_WORD_INVALID);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_TABLES, 3), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_TABLES, 5), 0);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_QUICK, 1), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_QUICK, 0), 1);
             // 換上快照（空的也可以）。
             let snap = write(&[(TableId::LastChoice3, vec![se("su", "已", 0)])], &[]).unwrap();
             let sd = fc_dict_open(snap.as_ptr(), snap.len());

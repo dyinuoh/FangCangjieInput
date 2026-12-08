@@ -10,7 +10,9 @@
 //! 使用者詞庫快照 user.snap（M3）用同一個格式，另外有：
 //! - 文字表 33～35：學習加成（字詞 → 分數×1000）、接續紀錄（「前\u{1f}後」→ 分數×1000）、
 //!   只出現過一次的連打字串（字串 → 最後出現的 Unix 秒）。
-//! - 碼表 48、49：各碼的「上次選擇」（三代、五代）。
+//! - 碼表 48～51：各碼的「上次選擇」（三代、五代、簡易三代、簡易五代）。
+//!
+//! 簡易（速成，M3 之後）：碼表 3、4 是單字的簡易碼，20、21 是連打各字簡易碼的詞碼。
 //! - 檔頭的 stamp 欄位：快照產生的 Unix 秒（系統詞庫為 0）。
 //!
 //! 讀取端遇到不認得的版本一律拒絕，不猜。載入時完整驗證一次，之後直接讀位元組，
@@ -68,6 +70,10 @@ pub enum TableId {
     Cangjie3 = 1,
     /// 倉頡五代單字碼表。
     Cangjie5 = 2,
+    /// 簡易（速成）單字碼表：三代碼的首碼加尾碼。
+    Quick3 = 3,
+    /// 簡易單字碼表：五代碼的首碼加尾碼。
+    Quick5 = 4,
     /// 以三代單字碼、規則一（首尾四碼）算出的詞碼。
     Words3R1 = 16,
     /// 以三代單字碼、規則二（RIME 五碼構詞）算出的詞碼。
@@ -76,10 +82,18 @@ pub enum TableId {
     Words5R1 = 18,
     /// 以五代單字碼、規則二算出的詞碼。
     Words5R2 = 19,
+    /// 簡易詞碼（連打各字的三代簡易碼，最長 6 碼）。
+    QuickWords3 = 20,
+    /// 簡易詞碼（連打各字的五代簡易碼）。
+    QuickWords5 = 21,
     /// 使用者快照：三代各碼的上次選擇。
     LastChoice3 = 48,
     /// 使用者快照：五代各碼的上次選擇。
     LastChoice5 = 49,
+    /// 使用者快照：簡易（三代）各碼的上次選擇。
+    LastChoiceQ3 = 50,
+    /// 使用者快照：簡易（五代）各碼的上次選擇。
+    LastChoiceQ5 = 51,
 }
 
 impl TableId {
@@ -87,12 +101,18 @@ impl TableId {
         match v {
             1 => Some(TableId::Cangjie3),
             2 => Some(TableId::Cangjie5),
+            3 => Some(TableId::Quick3),
+            4 => Some(TableId::Quick5),
             16 => Some(TableId::Words3R1),
             17 => Some(TableId::Words3R2),
             18 => Some(TableId::Words5R1),
             19 => Some(TableId::Words5R2),
+            20 => Some(TableId::QuickWords3),
+            21 => Some(TableId::QuickWords5),
             48 => Some(TableId::LastChoice3),
             49 => Some(TableId::LastChoice5),
+            50 => Some(TableId::LastChoiceQ3),
+            51 => Some(TableId::LastChoiceQ5),
             _ => None,
         }
     }
@@ -833,7 +853,8 @@ pub(crate) mod tests {
             se("egcrf", "灣", 20000),
             se("mf", "下", 40000),
         ];
-        let c5 = vec![se("l", "中", 80888)];
+        // 五代：「中」相同；「骨」只在五代；「己」五代另有碼 sv（測三五代並用）。
+        let c5 = vec![se("l", "中", 80888), se("bbb", "骨", 5000), se("sv", "己", 6000)];
         let w1 = vec![
             se("llyk", "中文", 1960),
             se("mubw", "電腦", 4748),
@@ -844,6 +865,11 @@ pub(crate) mod tests {
             se("iref", "台灣", 24111),
         ];
         let w2 = vec![se("llyk", "中文", 1960), se("mubvw", "電腦", 4748)];
+        // 簡易：由三代碼推導。
+        let q3 = crate::derive::quick_chars(&c3);
+        let words: Vec<(String, u32)> = w1.iter().map(|e| (e.text.clone(), e.freq)).collect();
+        let (qw, _) = crate::derive::CharCodes::from_entries(TableId::Quick3, &q3).word_tables(&words);
+        let qw3 = qw.into_iter().next().map(|(_, v)| v).unwrap_or_default();
         let mut lex: Vec<(String, u32)> = c3.iter().map(|e| (e.text.clone(), e.freq)).collect();
         lex.extend(w1.iter().map(|e| (e.text.clone(), e.freq)));
         lex.extend([("台北".to_string(), 9797), ("台北市".to_string(), 3473), ("電影".to_string(), 8000)]);
@@ -854,6 +880,8 @@ pub(crate) mod tests {
                     (TableId::Cangjie5, c5),
                     (TableId::Words3R1, w1),
                     (TableId::Words3R2, w2),
+                    (TableId::Quick3, q3),
+                    (TableId::QuickWords3, qw3),
                 ],
                 &lex,
             )
@@ -875,6 +903,10 @@ pub(crate) mod tests {
         assert!(d.lookup(TableId::Cangjie3, "ABC").is_empty());
         assert!(d.lookup(TableId::Cangjie3, "abcdefg").is_empty());
         assert_eq!(d.lookup(TableId::Cangjie5, "l").len(), 1);
+        let hi: Vec<_> = d.lookup(TableId::Quick3, "hi").iter().map(|c| c.text).collect();
+        assert_eq!(hi, ["我"]);
+        let lyk: Vec<_> = d.lookup(TableId::QuickWords3, "lyk").iter().map(|c| c.text).collect();
+        assert_eq!(lyk, ["中文"]);
         assert_eq!(d.lookup(TableId::Words3R1, "onmk")[0].text, "今天");
         assert_eq!(d.codes_of(TableId::Cangjie3, "我"), ["hqi"]);
     }

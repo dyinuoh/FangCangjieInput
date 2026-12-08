@@ -50,6 +50,10 @@ const ID_AUTOSTART: i32 = 105;
 const ID_RULE: i32 = 106;
 const ID_RULE_LABEL: i32 = 107;
 const ID_OPTIONS_GROUP: i32 = 108;
+const ID_TABLES_LABEL: i32 = 109;
+const ID_TABLES: i32 = 110;
+const ID_QUICK_LABEL: i32 = 111;
+const ID_QUICK: i32 = 112;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -250,6 +254,14 @@ impl App {
         check(ID_AUTOSTART, settings::autostart());
         let rule = if settings::get(settings::WORD_RULE) == 2 { 1 } else { 0 };
         send(item(self.hwnd, ID_RULE), CB_SETCURSEL, rule, 0);
+        let tables = settings::get(settings::TABLES).clamp(1, 4) as usize - 1;
+        send(item(self.hwnd, ID_TABLES), CB_SETCURSEL, tables, 0);
+        let quick = usize::from(settings::get(settings::QUICK) != 0);
+        send(item(self.hwnd, ID_QUICK), CB_SETCURSEL, quick, 0);
+        // 詞庫沒有五代碼表時只能用三代。
+        let has5 = self.system.as_ref().is_some_and(|d| d.has_table(fangcang_core::TableId::Cangjie5));
+        // SAFETY: 子視窗有效。
+        unsafe { EnableWindow(item(self.hwnd, ID_TABLES), has5 as i32) };
     }
 
     fn add_tray(&mut self) {
@@ -335,6 +347,19 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "單字全碼優先（完整單字碼的字排在詞前面）", check, 0, ID_CHARFIRST);
     create_child(hwnd, "BUTTON", "從我的選字學習（選字偏好、自動造詞、接續）", check, 0, ID_LEARNING);
     create_child(hwnd, "BUTTON", "登入 Windows 時啟動方倉助手", check, 0, ID_AUTOSTART);
+    let dropdown = (CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
+    create_child(hwnd, "STATIC", "輸入方式：", 0, 0, ID_QUICK_LABEL);
+    let combo = create_child(hwnd, "COMBOBOX", "", dropdown, 0, ID_QUICK);
+    for s in ["倉頡（完整字碼）", "簡易／速成（首碼加尾碼，例如 我 = hi）"] {
+        let t = w(s);
+        send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
+    }
+    create_child(hwnd, "STATIC", "碼表：", 0, 0, ID_TABLES_LABEL);
+    let combo = create_child(hwnd, "COMBOBOX", "", dropdown, 0, ID_TABLES);
+    for s in ["倉頡三代", "倉頡五代", "三代為主、五代為輔", "五代為主、三代為輔"] {
+        let t = w(s);
+        send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
+    }
     create_child(hwnd, "STATIC", "簡碼打詞的構詞規則：", 0, 0, ID_RULE_LABEL);
     let combo = create_child(hwnd, "COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL, 0, ID_RULE);
     for s in ["首尾四碼（例如 中文 = llyk）", "RIME 五碼構詞（例如 電腦 = mubvw）"] {
@@ -344,7 +369,7 @@ fn create_controls(hwnd: HWND) {
     create_child(
         hwnd,
         "STATIC",
-        "選項會在切換到其他程式、再切回來時生效。",
+        "選項會在切換到其他程式、再切回來時生效。選取文字後按 Ctrl+Alt+= 可以加詞。",
         0,
         0,
         ID_HINT,
@@ -438,7 +463,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 6 + l.px(30) + gap;
+    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 3 + l.px(30) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [ID_PREEDIT, ID_ASSOC, ID_CHARFIRST, ID_LEARNING, ID_AUTOSTART] {
@@ -446,9 +471,11 @@ fn layout(hwnd: HWND) {
         y += row;
     }
     let label_w = l.px(150);
-    place(ID_RULE_LABEL, inner, y + l.px(4), label_w, row);
-    place(ID_RULE, inner + label_w, y, l.px(300).min(cw - inner * 2 - label_w), l.px(200));
-    y += row + l.px(4);
+    for (label, combo) in [(ID_QUICK_LABEL, ID_QUICK), (ID_TABLES_LABEL, ID_TABLES), (ID_RULE_LABEL, ID_RULE)] {
+        place(label, inner, y + l.px(4), label_w, row);
+        place(combo, inner + label_w, y, l.px(300).min(cw - inner * 2 - label_w), l.px(200));
+        y += row + l.px(4);
+    }
     place(ID_HINT, inner, y + l.px(2), cw - 2 * inner, row);
     y = m + opt_h + gap;
 
@@ -502,6 +529,14 @@ fn on_option(hwnd: HWND, id: i32) {
         ID_RULE => {
             let sel = send(item(hwnd, ID_RULE), CB_GETCURSEL, 0, 0);
             settings::set(settings::WORD_RULE, if sel == 1 { 2 } else { 1 })
+        }
+        ID_TABLES => {
+            let sel = send(item(hwnd, ID_TABLES), CB_GETCURSEL, 0, 0);
+            settings::set(settings::TABLES, (sel.clamp(0, 3) + 1) as u32)
+        }
+        ID_QUICK => {
+            let sel = send(item(hwnd, ID_QUICK), CB_GETCURSEL, 0, 0);
+            settings::set(settings::QUICK, u32::from(sel == 1))
         }
         _ => true,
     };
@@ -724,7 +759,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 560 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 640 * dpi / 96 };
             0
         }
         WM_COMMAND => {
@@ -734,7 +769,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_PREEDIT | ID_ASSOC | ID_CHARFIRST | ID_LEARNING | ID_AUTOSTART if code == BN_CLICKED => {
                     on_option(hwnd, id)
                 }
-                ID_RULE if code == CBN_SELCHANGE => on_option(hwnd, id),
+                ID_RULE | ID_TABLES | ID_QUICK if code == CBN_SELCHANGE => on_option(hwnd, id),
                 ID_ADD => on_add(hwnd),
                 ID_DELETE => on_delete(hwnd),
                 ID_IMPORT => on_import(hwnd),
@@ -850,7 +885,7 @@ pub fn run(args: Args) -> i32 {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            720,
+            800,
             null_mut(),
             null_mut(),
             hinstance(),
@@ -861,7 +896,7 @@ pub fn run(args: Args) -> i32 {
         }
         // 依螢幕 DPI 放大視窗。
         let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        SetWindowPos(hwnd, null_mut(), 0, 0, 640 * dpi / 96, 720 * dpi / 96, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 640 * dpi / 96, 800 * dpi / 96, SWP_NOMOVE | SWP_NOZORDER);
         with_app(|a| {
             a.hwnd = hwnd;
             a.add_tray();

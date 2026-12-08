@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use fangcang_core::fcd::{write_ext, SourceEntry, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, RUNS_ID, USAGE_ID};
-use fangcang_core::learn::{decay, words_table, RUN_WINDOW_SECS};
-use fangcang_core::wordcode::{word_code, Rule};
+use fangcang_core::derive::CharCodes;
+use fangcang_core::learn::{decay, last_choice_table, CHAR_TABLES, RUN_WINDOW_SECS};
 use fangcang_core::{Dict, TableId};
 
 use crate::store::{Result, Store};
@@ -14,48 +14,6 @@ use crate::store::{Result, Store};
 const MAX_FOLLOWS_PER_PREV: usize = 30;
 /// 分數低於這個值不放進快照（值以 ×1000 的整數存）。
 const MIN_SCORE: f64 = 0.05;
-/// 一個詞最多取幾種碼的組合（多碼字）。
-const MAX_COMBOS: usize = 8;
-
-/// 單字碼表的反查：字 → 碼。
-fn char_codes(system: &Dict, table: TableId) -> HashMap<String, Vec<String>> {
-    let mut m: HashMap<String, Vec<String>> = HashMap::new();
-    for (code, text, _) in system.entries(table) {
-        if text.chars().count() == 1 {
-            m.entry(text.to_string()).or_default().push(code);
-        }
-    }
-    m
-}
-
-fn word_codes(map: &HashMap<String, Vec<String>>, word: &str) -> Vec<(Rule, String)> {
-    let mut combos: Vec<Vec<&str>> = vec![Vec::new()];
-    for c in word.chars() {
-        let Some(codes) = map.get(c.to_string().as_str()) else { return Vec::new() };
-        let mut next = Vec::new();
-        for combo in &combos {
-            for code in codes {
-                if next.len() < MAX_COMBOS {
-                    let mut v = combo.clone();
-                    v.push(code.as_str());
-                    next.push(v);
-                }
-            }
-        }
-        combos = next;
-    }
-    let mut out = Vec::new();
-    for combo in &combos {
-        for rule in [Rule::FirstLast4, Rule::Rime5] {
-            if let Some(code) = word_code(combo, rule) {
-                if !out.contains(&(rule, code.clone())) {
-                    out.push((rule, code));
-                }
-            }
-        }
-    }
-    out
-}
 
 fn scaled(score: f64) -> u32 {
     (score * 1000.0).round().clamp(0.0, u32::MAX as f64) as u32
@@ -66,49 +24,24 @@ pub fn build(store: &Store, system: &Dict, now: u64) -> Result<Vec<u8>> {
     let words = store.words()?;
     let mut tables: Vec<(TableId, Vec<SourceEntry>)> = Vec::new();
 
-    // 使用者詞的詞碼：每套單字碼表、兩種構詞規則。
-    for table in [TableId::Cangjie3, TableId::Cangjie5] {
+    // 使用者詞的詞碼：每套單字碼表（三代、五代、簡易），倉頡碼表兩種構詞規則。
+    for table in CHAR_TABLES {
         if !system.has_table(table) {
             continue;
         }
-        let map = char_codes(system, table);
-        let mut r1 = Vec::new();
-        let mut r2 = Vec::new();
-        for w in &words {
-            for (rule, code) in word_codes(&map, &w.text) {
-                let e = SourceEntry { code, text: w.text.clone(), freq: w.freq };
-                if words_table(table, rule) == words_table(table, Rule::FirstLast4) {
-                    r1.push(e);
-                } else {
-                    r2.push(e);
-                }
-            }
-        }
-        if !r1.is_empty() {
-            tables.push((words_table(table, Rule::FirstLast4), r1));
-        }
-        if !r2.is_empty() {
-            tables.push((words_table(table, Rule::Rime5), r2));
-        }
+        let codes = CharCodes::from_dict(system, table);
+        let pairs: Vec<(String, u32)> = words.iter().map(|w| (w.text.clone(), w.freq)).collect();
+        tables.extend(codes.word_tables(&pairs).0);
     }
 
-    // 上次選擇。
-    let mut last3 = Vec::new();
-    let mut last5 = Vec::new();
+    // 上次選擇：學習記錄的碼表代號（3、5、13、15）各自一張表。
+    let mut last: HashMap<TableId, Vec<SourceEntry>> = HashMap::new();
     for (tbl, code, text) in store.last_choice_rows()? {
-        let e = SourceEntry { code, text, freq: 0 };
-        if tbl == 5 {
-            last5.push(e);
-        } else {
-            last3.push(e);
-        }
+        last.entry(last_choice_table(tbl as u8)).or_default().push(SourceEntry { code, text, freq: 0 });
     }
-    if !last3.is_empty() {
-        tables.push((TableId::LastChoice3, last3));
-    }
-    if !last5.is_empty() {
-        tables.push((TableId::LastChoice5, last5));
-    }
+    let mut last: Vec<(TableId, Vec<SourceEntry>)> = last.into_iter().collect();
+    last.sort_by_key(|(t, _)| *t);
+    tables.extend(last);
 
     let lexicon: Vec<(String, u32)> = words.iter().map(|w| (w.text.clone(), w.freq)).collect();
 

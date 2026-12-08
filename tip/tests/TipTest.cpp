@@ -436,6 +436,15 @@ void SetShift(bool down) {
     SetKeyboardState(ks);
 }
 
+void SetCtrlAlt(bool down) {
+    BYTE ks[256];
+    GetKeyboardState(ks);
+    ks[VK_CONTROL] = ks[VK_LCONTROL] = down ? 0x80 : 0;
+    ks[VK_MENU] = ks[VK_LMENU] = down ? 0x80 : 0;
+    ks[VK_RCONTROL] = ks[VK_RMENU] = 0;
+    SetKeyboardState(ks);
+}
+
 HWND FindCandidateWindow() {
     HWND h = nullptr;
     while ((h = FindWindowExW(nullptr, h, L"FangCangCandidateWindow", nullptr)) != nullptr) {
@@ -1006,10 +1015,36 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     press('2');
     commit();
     expect += L"己";
+
+    // 手動加詞：組字區裡選好的「中天」按 Ctrl+Alt+=。
+    auto ctrlAltPlus = [&]() {
+        SetCtrlAlt(true);
+        int r = press(VK_OEM_PLUS);
+        SetCtrlAlt(false);
+        return r;
+    };
+    press('L'); press(VK_SPACE); press('M'); press('K'); press(VK_SPACE);
+    press(VK_ESCAPE);  // 關聯想（組字區保留）
+    Check(ctrlAltPlus() == TRUE && windowVisible(), "Ctrl+Alt+= 加詞並顯示提示");
+    press(VK_ESCAPE);
+    Check(store->text == expect && !composing() && !windowVisible(), "按鍵收掉提示，Esc 清空組字區");
+    press('L'); press('L'); press('M'); press('K');
+    c = candidates();
+    Check(std::find(c.begin(), c.end(), L"中天") != c.end(), "加的詞立刻可以用詞碼 llmk 打出");
+    press(VK_ESCAPE);
+    // 沒有組字區時取選取的文字（文件開頭的兩個字）。
+    const std::wstring selected = store->text.substr(0, 2);
+    store->selStart = 0;
+    store->selEnd = 2;
+    Check(ctrlAltPlus() == TRUE && store->text == expect, "選取文字後 Ctrl+Alt+=");
+    store->selStart = store->selEnd = static_cast<LONG>(store->text.size());
+    press(VK_ESCAPE);
     Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "手動選「己」後停用");
     std::string journal = ReadJournal();
     Check(journal.find("\tp\t3\tsu\t" + Utf8(L"己") + "\n") != std::string::npos, "學習記錄有「su → 己」的選字");
     Check(journal.find("\tp\t3\thqi\t") == std::string::npos, "直接按空白取首選不記錄");
+    Check(journal.find("\tw\t" + Utf8(L"中天") + "\n") != std::string::npos, "學習記錄有手動加的詞「中天」");
+    Check(journal.find("\tw\t" + Utf8(selected) + "\n") != std::string::npos, "學習記錄有選取文字加的詞");
 
     if (RunHelperMerge()) {
         Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "合併後重新啟用");
@@ -1017,6 +1052,18 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         c = candidates();
         Check(!c.empty() && c[0] == L"己", "新的引擎從快照學到 su 首選「己」");
         press(VK_ESCAPE);
+        press('L'); press('L'); press('M'); press('K');
+        c = candidates();
+        Check(std::find(c.begin(), c.end(), L"中天") != c.end(), "快照裡有手動加的詞「中天」");
+        press(VK_ESCAPE);
+        // 簡易模式（選項在取得焦點時重新讀取）。
+        SetTestOption(L"Quick", 1);
+        tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        press('H'); press('I');
+        c = candidates();
+        Check(!c.empty() && c[0] == L"的", "簡易模式：hi 的首選是「的」");
+        press(VK_ESCAPE);
+        SetTestOption(L"Quick", 0);
         Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "再次停用");
     }
     std::printf("       最後文件：%s\n", Utf8(store->text).c_str());

@@ -75,6 +75,8 @@ void ApplyUserOptions(FcEngine* e) {
         {L"WordRule", FC_OPT_WORD_RULE},
         {L"CharFirst", FC_OPT_CHAR_FIRST},
         {L"Learning", FC_OPT_LEARNING},
+        {L"Tables", FC_OPT_TABLES},
+        {L"Quick", FC_OPT_QUICK},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);
@@ -175,6 +177,14 @@ void CoreEngine::SetMode(uint32_t mode) noexcept { fc_engine_set_mode(engine_, m
 
 std::wstring CoreEngine::Preedit() const {
     return ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_preedit(engine_, b, c); });
+}
+
+std::wstring CoreEngine::ChosenText() const {
+    return ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_chosen_text(engine_, b, c); });
+}
+
+int CoreEngine::AddWord(const std::wstring& text) noexcept {
+    return fc_engine_add_word(engine_, reinterpret_cast<const uint16_t*>(text.data()), text.size());
 }
 
 std::wstring CoreEngine::TakeCommit() {

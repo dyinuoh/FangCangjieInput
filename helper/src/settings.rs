@@ -21,6 +21,10 @@ pub const CHAR_FIRST: (&str, u32) = ("CharFirst", 1);
 pub const LEARNING: (&str, u32) = ("Learning", 1);
 /// 1 = 首尾四碼、2 = RIME 五碼構詞。
 pub const WORD_RULE: (&str, u32) = ("WordRule", 1);
+/// 碼表：1 = 三代、2 = 五代、3 = 三代主五代輔、4 = 五代主三代輔。
+pub const TABLES: (&str, u32) = ("Tables", 1);
+/// 1 = 簡易（速成）。
+pub const QUICK: (&str, u32) = ("Quick", 0);
 
 pub fn get(opt: (&str, u32)) -> u32 {
     let mut v: u32 = 0;

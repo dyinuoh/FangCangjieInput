@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::fcd::{Dict, TableId, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, RUNS_ID, USAGE_ID};
+use crate::fcd::{Dict, TableId, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, MAX_CODE_LEN, RUNS_ID, USAGE_ID};
 use crate::wordcode::{word_code, Rule};
 
 /// 學習加成的半衰期：30 天。
@@ -42,7 +42,52 @@ pub fn learnable(s: &str) -> bool {
 }
 
 fn valid_code(c: &str) -> bool {
-    (1..=5).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase())
+    (1..=MAX_CODE_LEN).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// 手動加詞的長度範圍。
+pub const MIN_WORD: usize = 2;
+pub const MAX_WORD: usize = 8;
+
+/// 可以加成使用者詞的字串：2～8 個漢字。
+pub fn word_ok(s: &str) -> bool {
+    (MIN_WORD..=MAX_WORD).contains(&s.chars().count()) && s.chars().all(is_han)
+}
+
+/// 單字碼表的簡易（速成）版本。
+pub fn quick_table(base: TableId) -> TableId {
+    if base == TableId::Cangjie5 {
+        TableId::Quick5
+    } else {
+        TableId::Quick3
+    }
+}
+
+/// 倉頡碼的簡易碼：首碼加尾碼（一碼的字只有一碼）。
+pub fn quick_code(code: &str) -> String {
+    let b = code.as_bytes();
+    match b.len() {
+        0 => String::new(),
+        1 => code.to_string(),
+        n => [b[0] as char, b[n - 1] as char].iter().collect(),
+    }
+}
+
+/// 所有可能出現的單字碼表（主碼表與簡易），算使用者詞碼時逐一處理。
+pub const CHAR_TABLES: [TableId; 4] = [TableId::Cangjie3, TableId::Cangjie5, TableId::Quick3, TableId::Quick5];
+
+/// 某個單字碼表的「上次選擇」表代號（學習記錄裡的 3、5、13、15）。
+pub fn last_choice_table(tag: u8) -> TableId {
+    match tag {
+        5 => TableId::LastChoice5,
+        13 => TableId::LastChoiceQ3,
+        15 => TableId::LastChoiceQ5,
+        _ => TableId::LastChoice3,
+    }
+}
+
+fn valid_tag(tag: u8) -> bool {
+    matches!(tag, 3 | 5 | 13 | 15)
 }
 
 /// 分數從 `from` 秒衰減到 `to` 秒。
@@ -53,30 +98,34 @@ pub fn decay(score: f64, from_secs: u64, to_secs: u64) -> f64 {
     score * 0.5f64.powf((to_secs - from_secs) as f64 / HALF_LIFE_SECS)
 }
 
-/// 碼表代號在學習記錄裡的寫法：3 或 5。
+/// 單字碼表在學習記錄裡的寫法：三代 3、五代 5、簡易（三代）13、簡易（五代）15。
 pub fn table_tag(t: TableId) -> u8 {
-    if t == TableId::Cangjie5 {
-        5
-    } else {
-        3
+    match t {
+        TableId::Cangjie5 => 5,
+        TableId::Quick3 => 13,
+        TableId::Quick5 => 15,
+        _ => 3,
     }
 }
 
 /// 學習記錄的一筆事件。一行一筆，欄位以 Tab 分隔，第一欄是 Unix 毫秒。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// 從候選窗手動選了某個字詞（不是直接用空白送出首選）：`ms p 3|5 碼 字詞`。
+    /// 從候選窗手動選了某個字詞（不是直接用空白送出首選）：`ms p 碼表 碼 字詞`，
+    /// 碼表是 3、5、13（簡易三代）或 15（簡易五代）。
     Pick { ms: u64, table: u8, code: String, text: String },
     /// 在 prev 之後接著選了 next（聯想詞或手動選字）：`ms f 前 後`。
     Follow { ms: u64, prev: String, next: String },
     /// 逐字連打的 2～4 個字：`ms r 字串`。
     Run { ms: u64, text: String },
+    /// 使用者以 Ctrl+Alt+= 手動加的詞：`ms w 詞`。
+    Word { ms: u64, text: String },
 }
 
 impl Event {
     pub fn ms(&self) -> u64 {
         match self {
-            Event::Pick { ms, .. } | Event::Follow { ms, .. } | Event::Run { ms, .. } => *ms,
+            Event::Pick { ms, .. } | Event::Follow { ms, .. } | Event::Run { ms, .. } | Event::Word { ms, .. } => *ms,
         }
     }
 
@@ -85,6 +134,7 @@ impl Event {
             Event::Pick { ms, table, code, text } => format!("{ms}\tp\t{table}\t{code}\t{text}\n"),
             Event::Follow { ms, prev, next } => format!("{ms}\tf\t{prev}\t{next}\n"),
             Event::Run { ms, text } => format!("{ms}\tr\t{text}\n"),
+            Event::Word { ms, text } => format!("{ms}\tw\t{text}\n"),
         }
     }
 
@@ -95,7 +145,7 @@ impl Event {
         let ev = match (f.get(1).copied()?, f.len()) {
             ("p", 5) => {
                 let table: u8 = f[2].parse().ok()?;
-                if !(table == 3 || table == 5) || !valid_code(f[3]) || !learnable(f[4]) {
+                if !valid_tag(table) || !valid_code(f[3]) || !learnable(f[4]) {
                     return None;
                 }
                 Event::Pick { ms, table, code: f[3].into(), text: f[4].into() }
@@ -104,14 +154,16 @@ impl Event {
             ("r", 3) if learnable(f[2]) && (MIN_RUN..=MAX_RUN).contains(&f[2].chars().count()) => {
                 Event::Run { ms, text: f[2].into() }
             }
+            ("w", 3) if word_ok(f[2]) => Event::Word { ms, text: f[2].into() },
             _ => return None,
         };
         Some(ev)
     }
 }
 
-/// 以各字的碼算出一個詞在某個主碼表下兩種規則的詞碼（多碼字取各種組合）。
-pub fn word_codes_for(dict: &Dict, table: TableId, word: &str) -> Vec<(Rule, String)> {
+/// 以各字的碼算出一個詞在某個單字碼表下的詞碼（多碼字取各種組合）：(詞碼表, 碼)。
+/// 倉頡碼表算兩種構詞規則；簡易碼表是連打各字的簡易碼（最長 6 碼，太長的不收）。
+pub fn word_codes_for(dict: &Dict, table: TableId, word: &str) -> Vec<(TableId, String)> {
     let mut combos: Vec<Vec<String>> = vec![Vec::new()];
     for c in word.chars() {
         let mut buf = [0u8; 4];
@@ -134,25 +186,59 @@ pub fn word_codes_for(dict: &Dict, table: TableId, word: &str) -> Vec<(Rule, Str
     let mut out = Vec::new();
     for combo in &combos {
         let refs: Vec<&str> = combo.iter().map(String::as_str).collect();
-        for rule in [Rule::FirstLast4, Rule::Rime5] {
-            if let Some(code) = word_code(&refs, rule) {
-                if !out.contains(&(rule, code.clone())) {
-                    out.push((rule, code));
-                }
+        for (wt, code) in codes_from_parts(table, &refs) {
+            if !out.contains(&(wt, code.clone())) {
+                out.push((wt, code));
             }
         }
     }
     out
 }
 
-/// 詞碼表代號：主碼表與構詞規則。
+/// 由各字（某個單字碼表的）碼算出詞碼：(詞碼表, 碼)。
+pub fn codes_from_parts(table: TableId, parts: &[&str]) -> Vec<(TableId, String)> {
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    if matches!(table, TableId::Quick3 | TableId::Quick5) {
+        let code: String = parts.concat();
+        if code.len() > MAX_CODE_LEN || !valid_code(&code) {
+            return Vec::new();
+        }
+        return vec![(words_table(table, Rule::FirstLast4), code)];
+    }
+    let mut out = Vec::new();
+    for rule in [Rule::FirstLast4, Rule::Rime5] {
+        if let Some(code) = word_code(parts, rule) {
+            out.push((words_table(table, rule), code));
+        }
+    }
+    out
+}
+
+/// 詞碼表代號：單字碼表與構詞規則（簡易不分規則）。
 pub fn words_table(table: TableId, rule: Rule) -> TableId {
     match (table, rule) {
+        (TableId::Quick3, _) => TableId::QuickWords3,
+        (TableId::Quick5, _) => TableId::QuickWords5,
         (TableId::Cangjie5, Rule::FirstLast4) => TableId::Words5R1,
         (TableId::Cangjie5, Rule::Rime5) => TableId::Words5R2,
         (_, Rule::FirstLast4) => TableId::Words3R1,
         (_, Rule::Rime5) => TableId::Words3R2,
     }
+}
+
+/// 手動加詞的結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddWord {
+    /// 新加入。
+    Added,
+    /// 本來就有（系統詞或使用者詞）。
+    Exists,
+    /// 不是 2～8 個漢字。
+    Invalid,
+    /// 私密欄位，不加。
+    Private,
 }
 
 /// 引擎看到的使用者資料：最近一次載入的快照，加上之後在這個行程裡學到的東西。
@@ -212,7 +298,7 @@ impl UserData {
         if let Some((t, _)) = self.last.get(&(tag, code.to_string())) {
             return Some(t.clone());
         }
-        let lt = if tag == 5 { TableId::LastChoice5 } else { TableId::LastChoice3 };
+        let lt = last_choice_table(tag);
         self.snap.as_ref().and_then(|s| s.lookup(lt, code).first().map(|c| c.text.to_string()))
     }
 
@@ -314,7 +400,7 @@ impl UserData {
 
     /// 逐字連打了一串字。第二次出現（14 天內）就在這個行程裡先造成詞；
     /// 助手合併記錄時會照同樣的規則寫進 user.db。
-    pub fn run(&mut self, dict: &Dict, table: TableId, text: &str, now_ms: u64) -> Option<Event> {
+    pub fn run(&mut self, dict: &Dict, text: &str, now_ms: u64) -> Option<Event> {
         let n = text.chars().count();
         if !learnable(text) || !(MIN_RUN..=MAX_RUN).contains(&n) {
             return None;
@@ -323,7 +409,7 @@ impl UserData {
             return None;
         }
         if self.run_seen(text, now_ms) {
-            self.add_word(dict, table, text, now_ms);
+            self.add_word(dict, text, now_ms);
             self.runs.remove(text);
         } else {
             self.runs.insert(text.to_string(), now_ms);
@@ -331,12 +417,31 @@ impl UserData {
         Some(Event::Run { ms: now_ms, text: text.into() })
     }
 
-    fn add_word(&mut self, dict: &Dict, table: TableId, text: &str, now_ms: u64) {
+    /// 手動加詞（Ctrl+Alt+=）。已經是系統詞或使用者詞時回傳 [`AddWord::Exists`]，
+    /// 但仍寫一筆記錄（使用者可能刪過這個詞，現在要加回來）。
+    pub fn add_manual(&mut self, dict: &Dict, text: &str, now_ms: u64) -> (AddWord, Option<Event>) {
+        if !word_ok(text) {
+            return (AddWord::Invalid, None);
+        }
+        let exists = dict.word_freq(text).is_some() || self.word_freq(text).is_some();
+        if !exists {
+            self.add_word(dict, text, now_ms);
+        }
+        let ev = Some(Event::Word { ms: now_ms, text: text.into() });
+        (if exists { AddWord::Exists } else { AddWord::Added }, ev)
+    }
+
+    fn add_word(&mut self, dict: &Dict, text: &str, now_ms: u64) {
         self.words.insert(text.to_string(), now_ms);
-        for (rule, code) in word_codes_for(dict, table, text) {
-            let v = self.word_codes.entry((words_table(table, rule), code)).or_default();
-            if !v.iter().any(|w| w == text) {
-                v.push(text.to_string());
+        for table in CHAR_TABLES {
+            if !dict.has_table(table) {
+                continue;
+            }
+            for (wt, code) in word_codes_for(dict, table, text) {
+                let v = self.word_codes.entry((wt, code)).or_default();
+                if !v.iter().any(|w| w == text) {
+                    v.push(text.to_string());
+                }
             }
         }
     }
@@ -354,11 +459,13 @@ mod tests {
             Event::Pick { ms: 1, table: 3, code: "su".into(), text: "己".into() },
             Event::Follow { ms: 2, prev: "自".into(), next: "己".into() },
             Event::Run { ms: 3, text: "方倉".into() },
+            Event::Word { ms: 4, text: "方倉".into() },
+            Event::Pick { ms: 5, table: 13, code: "hi".into(), text: "我".into() },
         ];
         for e in &evs {
             assert_eq!(Event::parse(&e.to_line()).as_ref(), Some(e));
         }
-        for bad in ["", "x\tp\t3\tsu\t己", "1\tp\t4\tsu\t己", "1\tp\t3\tSU\t己", "1\tp\t3\tsu\tab", "1\tr\t方", "1\tr\t方倉方倉方", "1\tf\t自", "1\tq\tx"] {
+        for bad in ["", "x\tp\t3\tsu\t己", "1\tp\t4\tsu\t己", "1\tp\t3\tSU\t己", "1\tp\t3\tsu\tab", "1\tr\t方", "1\tr\t方倉方倉方", "1\tf\t自", "1\tq\tx", "1\tw\t方", "1\tp\t14\tsu\t己", "1\tp\t3\tabcdefg\t己"] {
             assert_eq!(Event::parse(bad), None, "{bad}");
         }
     }
@@ -373,7 +480,10 @@ mod tests {
     #[test]
     fn computes_word_codes_from_char_codes() {
         let d = sample_dict();
-        let codes = word_codes_for(&d, TableId::Cangjie3, "自己");
+        let codes: Vec<(Rule, String)> = word_codes_for(&d, TableId::Cangjie3, "自己")
+            .into_iter()
+            .map(|(t, c)| (if t == TableId::Words3R1 { Rule::FirstLast4 } else { Rule::Rime5 }, c))
+            .collect();
         assert!(codes.contains(&(Rule::FirstLast4, "husu".into())));
         assert!(word_codes_for(&d, TableId::Cangjie3, "自x").is_empty());
     }
@@ -390,17 +500,17 @@ mod tests {
         assert!(u.pick(TableId::Cangjie3, "su", "abc", t0).is_none());
 
         // 第一次連打只記下來，第二次才造詞。
-        assert!(u.run(&d, TableId::Cangjie3, "自中", t0).is_some());
+        assert!(u.run(&d, "自中", t0).is_some());
         assert_eq!(u.word_freq("自中"), None);
-        u.run(&d, TableId::Cangjie3, "自中", t0 + 1000);
+        u.run(&d, "自中", t0 + 1000);
         assert_eq!(u.word_freq("自中"), Some(USER_WORD_FREQ));
         assert_eq!(u.words_for_code(TableId::Words3R1, "hull"), [("自中".to_string(), USER_WORD_FREQ)]);
         // 已經是詞的不學。
-        assert!(u.run(&d, TableId::Cangjie3, "自己", t0).is_none());
+        assert!(u.run(&d, "自己", t0).is_none());
 
         // 超過 14 天才出現第二次：重新計算。
-        u.run(&d, TableId::Cangjie3, "中天", t0);
-        u.run(&d, TableId::Cangjie3, "中天", t0 + (RUN_WINDOW_SECS + 1) * 1000);
+        u.run(&d, "中天", t0);
+        u.run(&d, "中天", t0 + (RUN_WINDOW_SECS + 1) * 1000);
         assert_eq!(u.word_freq("中天"), None);
 
         u.follow("自", "己", t0);
