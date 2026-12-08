@@ -16,7 +16,7 @@ use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 3;
+pub const FC_ABI_VERSION: u32 = 4;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -47,6 +47,8 @@ pub const FC_OPT_ASSOCIATION: u32 = 2;
 /// 1 = 首尾四碼、2 = RIME 五碼構詞。
 pub const FC_OPT_WORD_RULE: u32 = 3;
 pub const FC_OPT_CHAR_FIRST: u32 = 4;
+/// 從使用者的選擇學習：1 = 開（預設）。
+pub const FC_OPT_LEARNING: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -263,6 +265,7 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
                 }
             }
             FC_OPT_CHAR_FIRST => o.char_first = value != 0,
+            FC_OPT_LEARNING => o.learning = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
@@ -322,6 +325,53 @@ pub unsafe extern "C" fn fc_engine_flush(engine: *mut FcEngine) {
         if let Some(e) = engine.as_mut() {
             e.0.flush();
         }
+    })
+}
+
+/// 換上使用者詞庫快照（user.snap，以 fc_dict_open 載入）；NULL 表示沒有。
+/// 引擎持有自己的參考，呼叫後可立即 fc_dict_release。
+///
+/// # Safety
+/// 指標須有效或為 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_user_dict(engine: *mut FcEngine, dict: *const FcDict) {
+    guard((), || {
+        if let Some(e) = engine.as_mut() {
+            e.0.set_user_dict(dict.as_ref().map(|d| Arc::clone(&d.0)));
+        }
+    })
+}
+
+/// 私密欄位（例如密碼）：1 = 不學習、不寫學習記錄。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_private(engine: *mut FcEngine, private: i32) {
+    guard((), || {
+        if let Some(e) = engine.as_mut() {
+            e.0.set_private(private != 0);
+        }
+    })
+}
+
+/// 取走累積的學習記錄（UTF-8，每筆一行，以換行結尾）。回傳位元組數。
+/// `cap` 小於全長時不寫入也不取走（呼叫端可先以 cap = 0 取得長度）；否則寫入並清空。
+///
+/// # Safety
+/// `buf` 須指向至少 `cap` 個位元組，或為 NULL（此時 cap 須為 0）。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_take_journal(engine: *mut FcEngine, buf: *mut u8, cap: usize) -> usize {
+    guard(0, || {
+        let Some(e) = engine.as_mut() else { return 0 };
+        let n = e.0.journal().len();
+        if n == 0 || buf.is_null() || cap < n {
+            return n;
+        }
+        let j = e.0.take_journal();
+        // SAFETY: 呼叫端保證 buf 指向至少 cap 個位元組，cap >= n。
+        std::ptr::copy_nonoverlapping(j.as_ptr(), buf, n);
+        n
     })
 }
 
@@ -498,6 +548,8 @@ mod tests {
             assert!(!e.is_null());
             // 引擎持有自己的參考，先釋放詞庫也沒關係。
             fc_dict_release(d);
+            // 這個測試不管學習（學習另外測）。
+            assert_eq!(fc_engine_set_option(e, FC_OPT_LEARNING, 0), 1);
             // 這段測試 M1 的打法：選字即送出、沒有聯想。
             assert_eq!(fc_engine_set_option(e, FC_OPT_PREEDIT, 0), 1);
             assert_eq!(fc_engine_set_option(e, FC_OPT_ASSOCIATION, 0), 1);
@@ -594,6 +646,51 @@ mod tests {
     }
 
     #[test]
+    fn learning_through_c_abi() {
+        let bytes = write(&[(TableId::Cangjie3, vec![se("su", "已", 9), se("su", "己", 5)])], &[]).unwrap();
+        unsafe {
+            let d = fc_dict_open(bytes.as_ptr(), bytes.len());
+            let e = fc_engine_new(d);
+            fc_engine_set_option(e, FC_OPT_PREEDIT, 0);
+            let pick_second = |e: *mut FcEngine| {
+                for k in [key(FC_KEY_CHAR, 's', 0), key(FC_KEY_CHAR, 'u', 0), key(FC_KEY_CHAR, '2', 0)] {
+                    fc_engine_process_key(e, &k);
+                }
+                fc_engine_clear_commit(e);
+            };
+            pick_second(e);
+            let n = fc_engine_take_journal(e, std::ptr::null_mut(), 0);
+            assert!(n > 0);
+            let mut small = vec![0u8; n - 1];
+            assert_eq!(fc_engine_take_journal(e, small.as_mut_ptr(), small.len()), n);
+            let mut buf = vec![0u8; n];
+            assert_eq!(fc_engine_take_journal(e, buf.as_mut_ptr(), buf.len()), n);
+            let line = String::from_utf8(buf).unwrap();
+            assert!(line.ends_with("\tp\t3\tsu\t己\n"), "{line}");
+            assert_eq!(fc_engine_take_journal(e, std::ptr::null_mut(), 0), 0);
+            // 上次選擇：下次 su 的首選是「己」。
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 's', 0));
+            fc_engine_process_key(e, &key(FC_KEY_CHAR, 'u', 0));
+            let mut one = [0u16; 1];
+            fc_engine_candidate(e, 0, one.as_mut_ptr(), 1);
+            assert_eq!(one[0], '己' as u16);
+            fc_engine_reset(e);
+            // 私密欄位不學。
+            fc_engine_set_private(e, 1);
+            pick_second(e);
+            assert_eq!(fc_engine_take_journal(e, std::ptr::null_mut(), 0), 0);
+            fc_engine_set_private(e, 0);
+            // 換上快照（空的也可以）。
+            let snap = write(&[(TableId::LastChoice3, vec![se("su", "已", 0)])], &[]).unwrap();
+            let sd = fc_dict_open(snap.as_ptr(), snap.len());
+            fc_engine_set_user_dict(e, sd);
+            fc_dict_release(sd);
+            fc_engine_free(e);
+            fc_dict_release(d);
+        }
+    }
+
+    #[test]
     fn null_and_garbage_are_harmless() {
         unsafe {
             assert!(fc_dict_open(std::ptr::null(), 10).is_null());
@@ -621,6 +718,9 @@ mod tests {
             assert_eq!(fc_engine_preedit_caret(std::ptr::null()), 0);
             assert_eq!(fc_engine_preedit_attrs(std::ptr::null(), std::ptr::null_mut(), 0), 0);
             assert_eq!(fc_engine_is_association(std::ptr::null()), 0);
+            fc_engine_set_user_dict(std::ptr::null_mut(), std::ptr::null());
+            fc_engine_set_private(std::ptr::null_mut(), 1);
+            assert_eq!(fc_engine_take_journal(std::ptr::null_mut(), std::ptr::null_mut(), 0), 0);
             // 非可列印 ASCII 的字元當作 Other。
             assert!(matches!(to_key_input(&key(FC_KEY_CHAR, ' ', 0)).key, Key::Other));
             assert!(matches!(to_key_input(&key(FC_KEY_CHAR, '我', 0)).key, Key::Other));

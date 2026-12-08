@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 3u
+#define FC_ABI_VERSION 4u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -46,6 +46,7 @@ extern "C" {
 #define FC_OPT_ASSOCIATION 2u  /* 聯想詞：1 = 開（預設） */
 #define FC_OPT_WORD_RULE   3u  /* 構詞規則：1 = 首尾四碼（預設）、2 = RIME 五碼構詞 */
 #define FC_OPT_CHAR_FIRST  4u  /* 單字全碼優先：1 = 開（預設） */
+#define FC_OPT_LEARNING    5u  /* 從使用者的選擇學習：1 = 開（預設） */
 
 /* fc_engine_preedit_attrs 的值 */
 #define FC_ATTR_INPUT     0u  /* 正在打的字根 */
@@ -102,6 +103,17 @@ int32_t fc_engine_process_key(FcEngine *engine, const FcKey *key);
 void fc_engine_reset(FcEngine *engine);
 /* 把組字區已選好的字放進待送出文字（丟掉打到一半的碼），其餘清掉。 */
 void fc_engine_flush(FcEngine *engine);
+
+/* 換上使用者詞庫快照（user.snap，以 fc_dict_open 載入）；NULL 表示沒有。
+   引擎持有自己的參考，呼叫後可立即 fc_dict_release。 */
+void fc_engine_set_user_dict(FcEngine *engine, const FcDict *dict);
+
+/* 私密欄位（例如密碼）：1 = 不學習、不寫學習記錄。 */
+void fc_engine_set_private(FcEngine *engine, int32_t private_field);
+
+/* 取走累積的學習記錄（UTF-8，每筆一行，以換行結尾），回傳位元組數。
+   cap 小於全長時不寫入也不取走（可先以 cap = 0 取得長度）；否則寫入並清空。 */
+size_t fc_engine_take_journal(FcEngine *engine, uint8_t *buf, size_t cap);
 /* 組字區有內容（已選的字、打到一半的碼或符號選單）。 */
 int32_t fc_engine_is_composing(const FcEngine *engine);
 

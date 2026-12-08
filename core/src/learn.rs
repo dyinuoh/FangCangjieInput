@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! 使用者學習（M3）。規則見 docs/design/選詞系統設計-v0.1.md「使用者學習」。
+//!
+//! 資料流：
+//! - 各行程的引擎把學習事件寫成文字行（[`Event::to_line`]），由文字服務附加到
+//!   `journal\<pid>.log`；同時更新自己記憶體裡的 [`UserData`]，所以學到的東西在同一個程式裡立刻生效。
+//! - 方倉助手定時合併所有 journal 到 user.db，再產生 user.snap（與 system.fcd 同格式）。
+//! - 引擎載入新的 user.snap 時，丟掉快照已涵蓋（時間早於快照）的記憶體紀錄，避免重複計分。
+//!
+//! 只學中文：事件裡的字詞一律是漢字，碼一律是 a–z。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::fcd::{Dict, TableId, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, RUNS_ID, USAGE_ID};
+use crate::wordcode::{word_code, Rule};
+
+/// 學習加成的半衰期：30 天。
+pub const HALF_LIFE_SECS: f64 = 30.0 * 86400.0;
+/// 自動造詞：同一串字在幾天內出現第二次。
+pub const RUN_WINDOW_SECS: u64 = 14 * 86400;
+/// 自動造詞：逐字打的字之間最多停頓多久（毫秒）。
+pub const RUN_GAP_MS: u64 = 3000;
+/// 自動造詞的長度範圍。
+pub const MIN_RUN: usize = 2;
+pub const MAX_RUN: usize = 4;
+/// 使用者詞的預設頻率（與系統詞頻同一尺度；「中文」約 1960）。
+pub const USER_WORD_FREQ: u32 = 1000;
+/// 每一分學習加成相當於頻率乘上 e^1.4 ≈ 4 倍。
+pub const USAGE_WEIGHT: f64 = 1.4;
+/// 一個字最多有幾個碼參與算詞碼（多碼字的組合數上限）。
+const MAX_CODE_COMBOS: usize = 8;
+
+pub fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+}
+
+/// 全是漢字、長度合理（1～8 字）的字串才學。
+pub fn learnable(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=8).contains(&n) && s.chars().all(is_han)
+}
+
+fn valid_code(c: &str) -> bool {
+    (1..=5).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// 分數從 `from` 秒衰減到 `to` 秒。
+pub fn decay(score: f64, from_secs: u64, to_secs: u64) -> f64 {
+    if to_secs <= from_secs {
+        return score;
+    }
+    score * 0.5f64.powf((to_secs - from_secs) as f64 / HALF_LIFE_SECS)
+}
+
+/// 碼表代號在學習記錄裡的寫法：3 或 5。
+pub fn table_tag(t: TableId) -> u8 {
+    if t == TableId::Cangjie5 {
+        5
+    } else {
+        3
+    }
+}
+
+/// 學習記錄的一筆事件。一行一筆，欄位以 Tab 分隔，第一欄是 Unix 毫秒。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// 從候選窗手動選了某個字詞（不是直接用空白送出首選）：`ms p 3|5 碼 字詞`。
+    Pick { ms: u64, table: u8, code: String, text: String },
+    /// 在 prev 之後接著選了 next（聯想詞或手動選字）：`ms f 前 後`。
+    Follow { ms: u64, prev: String, next: String },
+    /// 逐字連打的 2～4 個字：`ms r 字串`。
+    Run { ms: u64, text: String },
+}
+
+impl Event {
+    pub fn ms(&self) -> u64 {
+        match self {
+            Event::Pick { ms, .. } | Event::Follow { ms, .. } | Event::Run { ms, .. } => *ms,
+        }
+    }
+
+    pub fn to_line(&self) -> String {
+        match self {
+            Event::Pick { ms, table, code, text } => format!("{ms}\tp\t{table}\t{code}\t{text}\n"),
+            Event::Follow { ms, prev, next } => format!("{ms}\tf\t{prev}\t{next}\n"),
+            Event::Run { ms, text } => format!("{ms}\tr\t{text}\n"),
+        }
+    }
+
+    /// 解析一行；格式不對或內容不合規則（非漢字、碼不對）時回傳 None。
+    pub fn parse(line: &str) -> Option<Event> {
+        let f: Vec<&str> = line.trim_end_matches(['\r', '\n']).split('\t').collect();
+        let ms: u64 = f.first()?.parse().ok()?;
+        let ev = match (f.get(1).copied()?, f.len()) {
+            ("p", 5) => {
+                let table: u8 = f[2].parse().ok()?;
+                if !(table == 3 || table == 5) || !valid_code(f[3]) || !learnable(f[4]) {
+                    return None;
+                }
+                Event::Pick { ms, table, code: f[3].into(), text: f[4].into() }
+            }
+            ("f", 4) if learnable(f[2]) && learnable(f[3]) => Event::Follow { ms, prev: f[2].into(), next: f[3].into() },
+            ("r", 3) if learnable(f[2]) && (MIN_RUN..=MAX_RUN).contains(&f[2].chars().count()) => {
+                Event::Run { ms, text: f[2].into() }
+            }
+            _ => return None,
+        };
+        Some(ev)
+    }
+}
+
+/// 以各字的碼算出一個詞在某個主碼表下兩種規則的詞碼（多碼字取各種組合）。
+pub fn word_codes_for(dict: &Dict, table: TableId, word: &str) -> Vec<(Rule, String)> {
+    let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+    for c in word.chars() {
+        let mut buf = [0u8; 4];
+        let codes = dict.codes_of(table, c.encode_utf8(&mut buf));
+        if codes.is_empty() {
+            return Vec::new();
+        }
+        let mut next = Vec::new();
+        for combo in &combos {
+            for code in &codes {
+                if next.len() < MAX_CODE_COMBOS {
+                    let mut v = combo.clone();
+                    v.push(code.clone());
+                    next.push(v);
+                }
+            }
+        }
+        combos = next;
+    }
+    let mut out = Vec::new();
+    for combo in &combos {
+        let refs: Vec<&str> = combo.iter().map(String::as_str).collect();
+        for rule in [Rule::FirstLast4, Rule::Rime5] {
+            if let Some(code) = word_code(&refs, rule) {
+                if !out.contains(&(rule, code.clone())) {
+                    out.push((rule, code));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 詞碼表代號：主碼表與構詞規則。
+pub fn words_table(table: TableId, rule: Rule) -> TableId {
+    match (table, rule) {
+        (TableId::Cangjie5, Rule::FirstLast4) => TableId::Words5R1,
+        (TableId::Cangjie5, Rule::Rime5) => TableId::Words5R2,
+        (_, Rule::FirstLast4) => TableId::Words3R1,
+        (_, Rule::Rime5) => TableId::Words3R2,
+    }
+}
+
+/// 引擎看到的使用者資料：最近一次載入的快照，加上之後在這個行程裡學到的東西。
+#[derive(Default)]
+pub struct UserData {
+    snap: Option<Arc<Dict>>,
+    usage: HashMap<String, (f64, u64)>,
+    last: HashMap<(u8, String), (String, u64)>,
+    follow: HashMap<(String, String), (f64, u64)>,
+    /// 這個行程裡新造的詞：詞 → 學到的時間。
+    words: HashMap<String, u64>,
+    /// (詞碼表, 碼) → 詞。
+    word_codes: HashMap<(TableId, String), Vec<String>>,
+    /// 只出現過一次的連打字串 → 時間。
+    runs: HashMap<String, u64>,
+}
+
+impl UserData {
+    /// 換上新的快照，丟掉快照已涵蓋的記憶體紀錄。
+    pub fn set_snapshot(&mut self, snap: Option<Arc<Dict>>) {
+        let cutoff = snap.as_ref().map_or(0, |s| s.stamp() as u64 * 1000);
+        self.snap = snap;
+        self.usage.retain(|_, (_, ms)| *ms > cutoff);
+        self.last.retain(|_, (_, ms)| *ms > cutoff);
+        self.follow.retain(|_, (_, ms)| *ms > cutoff);
+        self.runs.retain(|_, ms| *ms > cutoff);
+        let words = &mut self.words;
+        words.retain(|_, ms| *ms > cutoff);
+        self.word_codes.retain(|_, v| {
+            v.retain(|w| words.contains_key(w));
+            !v.is_empty()
+        });
+    }
+
+    pub fn snapshot(&self) -> Option<&Arc<Dict>> {
+        self.snap.as_ref()
+    }
+
+    fn snap_secs(&self) -> u64 {
+        self.snap.as_ref().map_or(0, |s| s.stamp() as u64)
+    }
+
+    /// 學習加成（約等於衰減後的選用次數）。
+    pub fn usage(&self, text: &str, now_ms: u64) -> f64 {
+        let now = now_ms / 1000;
+        let snap = self
+            .snap
+            .as_ref()
+            .and_then(|s| s.text_value(USAGE_ID, text))
+            .map_or(0.0, |v| decay(v as f64 / 1000.0, self.snap_secs(), now));
+        let mem = self.usage.get(text).map_or(0.0, |(s, ms)| decay(*s, ms / 1000, now));
+        snap + mem
+    }
+
+    pub fn last_choice(&self, table: TableId, code: &str) -> Option<String> {
+        let tag = table_tag(table);
+        if let Some((t, _)) = self.last.get(&(tag, code.to_string())) {
+            return Some(t.clone());
+        }
+        let lt = if tag == 5 { TableId::LastChoice5 } else { TableId::LastChoice3 };
+        self.snap.as_ref().and_then(|s| s.lookup(lt, code).first().map(|c| c.text.to_string()))
+    }
+
+    /// 使用者詞的頻率；不是使用者詞時回傳 None。
+    pub fn word_freq(&self, text: &str) -> Option<u32> {
+        if self.words.contains_key(text) {
+            return Some(USER_WORD_FREQ);
+        }
+        self.snap.as_ref().and_then(|s| s.text_value(LEXICON_ID, text))
+    }
+
+    /// 某個詞碼的使用者詞（詞、頻率）。
+    pub fn words_for_code(&self, words_table: TableId, code: &str) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = self
+            .snap
+            .as_ref()
+            .map(|s| s.lookup(words_table, code).into_iter().map(|c| (c.text.to_string(), c.freq)).collect())
+            .unwrap_or_default();
+        if let Some(v) = self.word_codes.get(&(words_table, code.to_string())) {
+            for w in v {
+                if !out.iter().any(|(t, _)| t == w) {
+                    out.push((w.clone(), USER_WORD_FREQ));
+                }
+            }
+        }
+        out
+    }
+
+    /// 在 prev 之後曾接著選的字詞，分數高的先。
+    pub fn follows(&self, prev: &str, now_ms: u64) -> Vec<(String, f64)> {
+        let now = now_ms / 1000;
+        let mut out: Vec<(String, f64)> = Vec::new();
+        if let Some(s) = &self.snap {
+            for (next, v) in s.text_prefix(FOLLOW_ID, &format!("{prev}{FOLLOW_SEP}")) {
+                out.push((next.to_string(), decay(v as f64 / 1000.0, self.snap_secs(), now)));
+            }
+        }
+        for ((p, n), (score, ms)) in &self.follow {
+            if p == prev {
+                let s = decay(*score, ms / 1000, now);
+                match out.iter_mut().find(|(t, _)| t == n) {
+                    Some(x) => x.1 += s,
+                    None => out.push((n.clone(), s)),
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    /// 以 prefix 開頭的使用者詞，取剩下的部分。
+    pub fn continuations(&self, prefix: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .snap
+            .as_ref()
+            .map(|s| s.text_prefix(LEXICON_ID, prefix).into_iter().map(|(t, _)| t.to_string()).collect())
+            .unwrap_or_default();
+        for w in self.words.keys() {
+            if let Some(rest) = w.strip_prefix(prefix) {
+                if !rest.is_empty() && !out.iter().any(|x| x == rest) {
+                    out.push(rest.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn run_seen(&self, text: &str, now_ms: u64) -> bool {
+        let window = RUN_WINDOW_SECS * 1000;
+        if self.runs.get(text).is_some_and(|&ms| now_ms.saturating_sub(ms) <= window) {
+            return true;
+        }
+        self.snap
+            .as_ref()
+            .and_then(|s| s.text_value(RUNS_ID, text))
+            .is_some_and(|secs| now_ms.saturating_sub(secs as u64 * 1000) <= window)
+    }
+
+    // ---- 學習（同時回傳要寫進學習記錄的事件） ----
+
+    pub fn pick(&mut self, table: TableId, code: &str, text: &str, now_ms: u64) -> Option<Event> {
+        if !learnable(text) || !valid_code(code) {
+            return None;
+        }
+        let e = self.usage.entry(text.to_string()).or_insert((0.0, now_ms));
+        *e = (decay(e.0, e.1 / 1000, now_ms / 1000) + 1.0, now_ms);
+        self.last.insert((table_tag(table), code.to_string()), (text.to_string(), now_ms));
+        Some(Event::Pick { ms: now_ms, table: table_tag(table), code: code.into(), text: text.into() })
+    }
+
+    pub fn follow(&mut self, prev: &str, next: &str, now_ms: u64) -> Option<Event> {
+        if !learnable(prev) || !learnable(next) {
+            return None;
+        }
+        let e = self.follow.entry((prev.to_string(), next.to_string())).or_insert((0.0, now_ms));
+        *e = (decay(e.0, e.1 / 1000, now_ms / 1000) + 1.0, now_ms);
+        Some(Event::Follow { ms: now_ms, prev: prev.into(), next: next.into() })
+    }
+
+    /// 逐字連打了一串字。第二次出現（14 天內）就在這個行程裡先造成詞；
+    /// 助手合併記錄時會照同樣的規則寫進 user.db。
+    pub fn run(&mut self, dict: &Dict, table: TableId, text: &str, now_ms: u64) -> Option<Event> {
+        let n = text.chars().count();
+        if !learnable(text) || !(MIN_RUN..=MAX_RUN).contains(&n) {
+            return None;
+        }
+        if dict.word_freq(text).is_some() || self.word_freq(text).is_some() {
+            return None;
+        }
+        if self.run_seen(text, now_ms) {
+            self.add_word(dict, table, text, now_ms);
+            self.runs.remove(text);
+        } else {
+            self.runs.insert(text.to_string(), now_ms);
+        }
+        Some(Event::Run { ms: now_ms, text: text.into() })
+    }
+
+    fn add_word(&mut self, dict: &Dict, table: TableId, text: &str, now_ms: u64) {
+        self.words.insert(text.to_string(), now_ms);
+        for (rule, code) in word_codes_for(dict, table, text) {
+            let v = self.word_codes.entry((words_table(table, rule), code)).or_default();
+            if !v.iter().any(|w| w == text) {
+                v.push(text.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fcd::tests::sample_dict;
+    use crate::fcd::{write_ext, SourceEntry};
+
+    #[test]
+    fn event_lines_roundtrip() {
+        let evs = [
+            Event::Pick { ms: 1, table: 3, code: "su".into(), text: "己".into() },
+            Event::Follow { ms: 2, prev: "自".into(), next: "己".into() },
+            Event::Run { ms: 3, text: "方倉".into() },
+        ];
+        for e in &evs {
+            assert_eq!(Event::parse(&e.to_line()).as_ref(), Some(e));
+        }
+        for bad in ["", "x\tp\t3\tsu\t己", "1\tp\t4\tsu\t己", "1\tp\t3\tSU\t己", "1\tp\t3\tsu\tab", "1\tr\t方", "1\tr\t方倉方倉方", "1\tf\t自", "1\tq\tx"] {
+            assert_eq!(Event::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn decay_halves_in_thirty_days() {
+        let d = decay(2.0, 0, 30 * 86400);
+        assert!((d - 1.0).abs() < 1e-9);
+        assert_eq!(decay(2.0, 100, 50), 2.0);
+    }
+
+    #[test]
+    fn computes_word_codes_from_char_codes() {
+        let d = sample_dict();
+        let codes = word_codes_for(&d, TableId::Cangjie3, "自己");
+        assert!(codes.contains(&(Rule::FirstLast4, "husu".into())));
+        assert!(word_codes_for(&d, TableId::Cangjie3, "自x").is_empty());
+    }
+
+    #[test]
+    fn learns_in_memory_and_forgets_after_snapshot() {
+        let d = sample_dict();
+        let mut u = UserData::default();
+        let t0 = 1_700_000_000_000u64;
+        assert!(u.pick(TableId::Cangjie3, "su", "己", t0).is_some());
+        assert!((u.usage("己", t0) - 1.0).abs() < 1e-9);
+        assert_eq!(u.last_choice(TableId::Cangjie3, "su").as_deref(), Some("己"));
+        assert_eq!(u.last_choice(TableId::Cangjie5, "su"), None);
+        assert!(u.pick(TableId::Cangjie3, "su", "abc", t0).is_none());
+
+        // 第一次連打只記下來，第二次才造詞。
+        assert!(u.run(&d, TableId::Cangjie3, "自中", t0).is_some());
+        assert_eq!(u.word_freq("自中"), None);
+        u.run(&d, TableId::Cangjie3, "自中", t0 + 1000);
+        assert_eq!(u.word_freq("自中"), Some(USER_WORD_FREQ));
+        assert_eq!(u.words_for_code(TableId::Words3R1, "hull"), [("自中".to_string(), USER_WORD_FREQ)]);
+        // 已經是詞的不學。
+        assert!(u.run(&d, TableId::Cangjie3, "自己", t0).is_none());
+
+        // 超過 14 天才出現第二次：重新計算。
+        u.run(&d, TableId::Cangjie3, "中天", t0);
+        u.run(&d, TableId::Cangjie3, "中天", t0 + (RUN_WINDOW_SECS + 1) * 1000);
+        assert_eq!(u.word_freq("中天"), None);
+
+        u.follow("自", "己", t0);
+        assert_eq!(u.follows("自", t0)[0].0, "己");
+
+        // 快照（stamp 在這些事件之後）載入後，記憶體紀錄丟掉，改用快照的值。
+        let snap = write_ext(
+            &[(TableId::LastChoice3, vec![SourceEntry { code: "su".into(), text: "巳".into(), freq: 0 }])],
+            &[(USAGE_ID, vec![("己".into(), 3000)])],
+            (t0 / 1000 + 3600 * 24 * 30) as u32,
+        )
+        .unwrap();
+        u.set_snapshot(Some(Arc::new(Dict::from_bytes(&snap).unwrap())));
+        assert_eq!(u.word_freq("自中"), None);
+        assert_eq!(u.last_choice(TableId::Cangjie3, "su").as_deref(), Some("巳"));
+        let now = t0 + 3600 * 24 * 60 * 1000;
+        assert!((u.usage("己", now) - 1.5).abs() < 1e-6);
+        assert!(u.follows("自", now).is_empty());
+    }
+}

@@ -7,6 +7,12 @@
 //! - 詞彙表（lexicon）：所有字與詞的頻率，依 UTF-8 文字排序，用來在組字區自動挑字
 //!   （這串字是不是詞、多常見）與聯想（以某些字開頭的詞）。
 //!
+//! 使用者詞庫快照 user.snap（M3）用同一個格式，另外有：
+//! - 文字表 33～35：學習加成（字詞 → 分數×1000）、接續紀錄（「前\u{1f}後」→ 分數×1000）、
+//!   只出現過一次的連打字串（字串 → 最後出現的 Unix 秒）。
+//! - 碼表 48、49：各碼的「上次選擇」（三代、五代）。
+//! - 檔頭的 stamp 欄位：快照產生的 Unix 秒（系統詞庫為 0）。
+//!
 //! 讀取端遇到不認得的版本一律拒絕，不猜。載入時完整驗證一次，之後直接讀位元組，
 //! 不另外建資料結構，所以可以直接查記憶體對映的檔案，各行程共用同一份實體記憶體。
 //!
@@ -17,13 +23,13 @@
 //!   0  magic        b"FCD\0"
 //!   4  format       u32 = 2
 //!   8  table_count  u32（含 lexicon）
-//!  12  reserved     u32 = 0
+//!  12  stamp        u32（快照產生的 Unix 秒；系統詞庫為 0）
 //!  16  checksum     u64  FNV-1a 64，涵蓋第 24 byte 之後的全部內容
 //! 目錄，每套 20 bytes
 //!   table_id u32, entry_count u32, entries_offset u32, strings_offset u32, strings_len u32
 //! 碼表條目，每筆 16 bytes，依 (code, 頻率由高到低, 字) 排序
 //!   code [u8; 6]（a–z，不足補 0）, text_len u8, reserved u8, text_offset u32, freq u32
-//! lexicon 條目（table_id = 32），每筆 12 bytes，依 UTF-8 文字排序、不重複
+//! 文字表條目（table_id = 32～47，32 為 lexicon），每筆 12 bytes，依 UTF-8 文字排序、不重複
 //!   text_offset u32, text_len u8, reserved [u8; 3], freq u32
 //! 字串區：UTF-8
 //! ```
@@ -36,6 +42,18 @@ pub const FORMAT_VERSION: u32 = 2;
 pub const MAX_CODE_LEN: usize = 6;
 /// lexicon 在目錄裡的代號。
 pub const LEXICON_ID: u32 = 32;
+/// 使用者快照：學習加成（字詞 → 分數×1000，已衰減到快照時間）。
+pub const USAGE_ID: u32 = 33;
+/// 使用者快照：接續紀錄（「前\u{1f}後」→ 分數×1000）。
+pub const FOLLOW_ID: u32 = 34;
+/// 使用者快照：只出現過一次的連打字串（字串 → 最後出現的 Unix 秒）。
+pub const RUNS_ID: u32 = 35;
+/// 接續紀錄鍵中前後兩段的分隔字元。
+pub const FOLLOW_SEP: char = '\u{1f}';
+
+fn is_text_table(id: u32) -> bool {
+    (32..48).contains(&id)
+}
 
 const HEADER_LEN: usize = 24;
 const DIR_ENTRY_LEN: usize = 20;
@@ -58,6 +76,10 @@ pub enum TableId {
     Words5R1 = 18,
     /// 以五代單字碼、規則二算出的詞碼。
     Words5R2 = 19,
+    /// 使用者快照：三代各碼的上次選擇。
+    LastChoice3 = 48,
+    /// 使用者快照：五代各碼的上次選擇。
+    LastChoice5 = 49,
 }
 
 impl TableId {
@@ -69,6 +91,8 @@ impl TableId {
             17 => Some(TableId::Words3R2),
             18 => Some(TableId::Words5R1),
             19 => Some(TableId::Words5R2),
+            48 => Some(TableId::LastChoice3),
+            49 => Some(TableId::LastChoice5),
             _ => None,
         }
     }
@@ -160,8 +184,10 @@ enum Bytes {
 pub struct Dict {
     data: Bytes,
     tables: Vec<Table>,
-    lexicon: Option<Section>,
+    /// 文字表（代號、範圍）；lexicon 是代號 32。
+    texts: Vec<(u32, Section)>,
     total_freq: u64,
+    stamp: u32,
 }
 
 impl fmt::Debug for Dict {
@@ -169,7 +195,7 @@ impl fmt::Debug for Dict {
         f.debug_struct("Dict")
             .field("bytes", &self.bytes().len())
             .field("tables", &self.tables.iter().map(|t| (t.id, t.sec.count)).collect::<Vec<_>>())
-            .field("lexicon", &self.lexicon.map_or(0, |l| l.count))
+            .field("texts", &self.texts.iter().map(|(id, s)| (*id, s.count)).collect::<Vec<_>>())
             .finish()
     }
 }
@@ -273,15 +299,17 @@ impl Dict {
     }
 
     fn load(data: Bytes) -> Result<Dict, FcdError> {
-        let mut dict = Dict { data, tables: Vec::new(), lexicon: None, total_freq: 0 };
-        let (tables, lexicon, total) = Self::validate(dict.bytes())?;
+        let mut dict = Dict { data, tables: Vec::new(), texts: Vec::new(), total_freq: 0, stamp: 0 };
+        let (tables, texts, total) = Self::validate(dict.bytes())?;
+        dict.stamp = u32_at(dict.bytes(), 12)?;
         dict.tables = tables;
-        dict.lexicon = lexicon;
+        dict.texts = texts;
         dict.total_freq = total;
         Ok(dict)
     }
 
-    fn validate(data: &[u8]) -> Result<(Vec<Table>, Option<Section>, u64), FcdError> {
+    #[allow(clippy::type_complexity)]
+    fn validate(data: &[u8]) -> Result<(Vec<Table>, Vec<(u32, Section)>, u64), FcdError> {
         if data.len() < HEADER_LEN {
             return Err(FcdError::TooShort);
         }
@@ -299,7 +327,7 @@ impl Dict {
         }
 
         let mut tables: Vec<Table> = Vec::with_capacity(table_count.min(16));
-        let mut lexicon = None;
+        let mut texts: Vec<(u32, Section)> = Vec::new();
         let mut total = 0u64;
         for t in 0..table_count {
             let dir = t
@@ -308,8 +336,8 @@ impl Dict {
                 .ok_or(FcdError::OutOfBounds)?;
             let raw_id = u32_at(data, dir)?;
 
-            if raw_id == LEXICON_ID {
-                if lexicon.is_some() {
+            if is_text_table(raw_id) {
+                if texts.iter().any(|(id, _)| *id == raw_id) {
                     return Err(FcdError::DuplicateTable(raw_id));
                 }
                 let (sec, slen) = section(data, dir, LEX_ENTRY_LEN)?;
@@ -324,9 +352,11 @@ impl Dict {
                         return Err(FcdError::Unsorted);
                     }
                     prev = Some(text);
-                    total += rd32(data, e + 8) as u64;
+                    if raw_id == LEXICON_ID {
+                        total += rd32(data, e + 8) as u64;
+                    }
                 }
-                lexicon = Some(sec);
+                texts.push((raw_id, sec));
                 continue;
             }
 
@@ -355,7 +385,7 @@ impl Dict {
             }
             tables.push(Table { id, sec });
         }
-        Ok((tables, lexicon, total))
+        Ok((tables, texts, total))
     }
 
     pub fn has_table(&self, id: TableId) -> bool {
@@ -372,7 +402,60 @@ impl Dict {
 
     /// lexicon 的筆數。
     pub fn lexicon_len(&self) -> usize {
-        self.lexicon.map_or(0, |l| l.count)
+        self.text_section(LEXICON_ID).map_or(0, |l| l.count)
+    }
+
+    /// 檔頭的 stamp（快照產生的 Unix 秒；系統詞庫為 0）。
+    pub fn stamp(&self) -> u32 {
+        self.stamp
+    }
+
+    fn text_section(&self, id: u32) -> Option<&Section> {
+        self.texts.iter().find(|(t, _)| *t == id).map(|(_, s)| s)
+    }
+
+    /// 某一套碼表的全部條目（碼、字、頻率），依碼排序。
+    pub fn entries(&self, table: TableId) -> Vec<(String, &str, u32)> {
+        let Some(t) = self.table(table) else { return Vec::new() };
+        (0..t.sec.count)
+            .map(|i| {
+                let c = self.code_at(t, i);
+                (String::from_utf8_lossy(&c[..code_len(c)]).into_owned(), self.text_at(t, i), self.freq_at(t, i))
+            })
+            .collect()
+    }
+
+    /// 文字表的全部條目（文字、數值），依文字排序。
+    pub fn text_entries(&self, id: u32) -> Vec<(&str, u32)> {
+        let Some(l) = self.text_section(id) else { return Vec::new() };
+        (0..l.count)
+            .map(|i| (std::str::from_utf8(self.lex_text(l, i)).unwrap_or(""), self.lex_freq(l, i)))
+            .collect()
+    }
+
+    /// 文字表裡某個字串的數值。
+    pub fn text_value(&self, id: u32, text: &str) -> Option<u32> {
+        let l = self.text_section(id)?;
+        let key = text.as_bytes();
+        let i = self.lex_lower_bound(l, key);
+        (i < l.count && self.lex_text(l, i) == key).then(|| self.lex_freq(l, i))
+    }
+
+    /// 文字表裡以 `prefix` 開頭的條目（去掉 prefix 後的部分、數值），依文字排序。
+    pub fn text_prefix(&self, id: u32, prefix: &str) -> Vec<(&str, u32)> {
+        let Some(l) = self.text_section(id) else { return Vec::new() };
+        let key = prefix.as_bytes();
+        let mut out = Vec::new();
+        for i in self.lex_lower_bound(l, key)..l.count {
+            let t = self.lex_text(l, i);
+            if !t.starts_with(key) {
+                break;
+            }
+            if t.len() > key.len() {
+                out.push((std::str::from_utf8(&t[key.len()..]).unwrap_or(""), self.lex_freq(l, i)));
+            }
+        }
+        out
     }
 
     /// lexicon 全部頻率的總和（把頻率換成機率用）。
@@ -539,15 +622,12 @@ impl Dict {
 
     /// 字或詞在 lexicon 裡的頻率；不在 lexicon 時回傳 None。
     pub fn word_freq(&self, text: &str) -> Option<u32> {
-        let l = self.lexicon.as_ref()?;
-        let key = text.as_bytes();
-        let i = self.lex_lower_bound(l, key);
-        (i < l.count && self.lex_text(l, i) == key).then(|| self.lex_freq(l, i))
+        self.text_value(LEXICON_ID, text)
     }
 
     /// 以 `prefix` 開頭、比它長的詞，回傳去掉 prefix 後的部分，依頻率由高到低，最多 `limit` 筆。
     pub fn continuations(&self, prefix: &str, limit: usize) -> Vec<Candidate<'_>> {
-        let Some(l) = self.lexicon.as_ref() else { return Vec::new() };
+        let Some(l) = self.text_section(LEXICON_ID) else { return Vec::new() };
         let key = prefix.as_bytes();
         if key.is_empty() || limit == 0 {
             return Vec::new();
@@ -600,7 +680,27 @@ fn put_dir(body: &mut [u8], index: usize, id: u32, count: usize, eoff: usize, so
 
 /// 把各碼表與 lexicon（字詞、頻率）編成 system.fcd 位元組。lexicon 可為空（不寫入）。
 pub fn write(tables: &[(TableId, Vec<SourceEntry>)], lexicon: &[(String, u32)]) -> Result<Vec<u8>, FcdError> {
-    let n_dir = tables.len() + usize::from(!lexicon.is_empty());
+    let texts = if lexicon.is_empty() { Vec::new() } else { vec![(LEXICON_ID, lexicon.to_vec())] };
+    write_ext(tables, &texts, 0)
+}
+
+/// 一般化的寫入：碼表、文字表（代號 32～47）與檔頭 stamp。空的文字表不寫入。
+#[allow(clippy::type_complexity)]
+pub fn write_ext(
+    tables: &[(TableId, Vec<SourceEntry>)],
+    texts: &[(u32, Vec<(String, u32)>)],
+    stamp: u32,
+) -> Result<Vec<u8>, FcdError> {
+    let texts: Vec<&(u32, Vec<(String, u32)>)> = texts.iter().filter(|(_, v)| !v.is_empty()).collect();
+    for (i, (id, _)) in texts.iter().enumerate() {
+        if !is_text_table(*id) {
+            return Err(FcdError::UnknownTable(*id));
+        }
+        if texts[..i].iter().any(|(x, _)| x == id) {
+            return Err(FcdError::DuplicateTable(*id));
+        }
+    }
+    let n_dir = tables.len() + texts.len();
     let mut body: Vec<u8> = vec![0; n_dir * DIR_ENTRY_LEN];
     let mut seen = Vec::new();
 
@@ -653,7 +753,7 @@ pub fn write(tables: &[(TableId, Vec<SourceEntry>)], lexicon: &[(String, u32)]) 
         put_dir(&mut body, ti, *id as u32, items.len(), entries_off, strings_off, strings.len())?;
     }
 
-    if !lexicon.is_empty() {
+    for (ti, (text_id, lexicon)) in texts.iter().enumerate() {
         let mut items: Vec<&(String, u32)> = lexicon.iter().collect();
         for (t, _) in &items {
             if t.is_empty() || t.len() > u8::MAX as usize {
@@ -677,14 +777,14 @@ pub fn write(tables: &[(TableId, Vec<SourceEntry>)], lexicon: &[(String, u32)]) 
         body.extend_from_slice(&entry_bytes);
         let strings_off = HEADER_LEN + body.len();
         body.extend_from_slice(&strings);
-        put_dir(&mut body, tables.len(), LEXICON_ID, items.len(), entries_off, strings_off, strings.len())?;
+        put_dir(&mut body, tables.len() + ti, *text_id, items.len(), entries_off, strings_off, strings.len())?;
     }
 
     let mut out = Vec::with_capacity(HEADER_LEN + body.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&to_u32(n_dir)?.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&stamp.to_le_bytes());
     out.extend_from_slice(&fnv1a64(&body).to_le_bytes());
     out.extend_from_slice(&body);
     Ok(out)
@@ -803,6 +903,32 @@ pub(crate) mod tests {
         assert!(d.continuations("", 10).is_empty());
         let c: Vec<_> = d.continuations("電", 10).iter().map(|c| c.text).collect();
         assert_eq!(c, ["影", "腦"]);
+    }
+
+    #[test]
+    fn user_snapshot_tables() {
+        let bytes = write_ext(
+            &[(TableId::LastChoice3, vec![se("su", "己", 0)]), (TableId::Words3R1, vec![se("yhoh", "方倉", 1000)])],
+            &[
+                (LEXICON_ID, vec![("方倉".into(), 1000)]),
+                (USAGE_ID, vec![("己".into(), 2500)]),
+                (FOLLOW_ID, vec![(format!("自{FOLLOW_SEP}己"), 1000), (format!("自{FOLLOW_SEP}由"), 3000)]),
+                (RUNS_ID, vec![]),
+            ],
+            1_700_000_000,
+        )
+        .unwrap();
+        let d = Dict::from_bytes(&bytes).unwrap();
+        assert_eq!(d.stamp(), 1_700_000_000);
+        assert_eq!(d.lookup(TableId::LastChoice3, "su")[0].text, "己");
+        assert_eq!(d.text_value(USAGE_ID, "己"), Some(2500));
+        assert_eq!(d.text_value(USAGE_ID, "已"), None);
+        assert_eq!(d.text_value(RUNS_ID, "x"), None);
+        assert_eq!(d.text_prefix(FOLLOW_ID, &format!("自{FOLLOW_SEP}")), [("己", 1000), ("由", 3000)]);
+        assert_eq!(d.text_entries(LEXICON_ID), [("方倉", 1000)]);
+        assert_eq!(d.entries(TableId::Words3R1), [("yhoh".to_string(), "方倉", 1000)]);
+        assert_eq!(d.total_freq(), 1000);
+        assert_eq!(write_ext(&[], &[(99, vec![("a".into(), 1)])], 0).unwrap_err(), FcdError::UnknownTable(99));
     }
 
     #[test]

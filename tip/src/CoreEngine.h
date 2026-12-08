@@ -65,12 +65,20 @@ public:
     bool SelectCandidate(size_t index) noexcept;
     bool SetHighlight(size_t index) noexcept;
 
-    // 釋放程序共用的詞庫（DLL 卸載時呼叫）。
+    // 重新讀使用者選項，使用者詞庫快照有變時換上新的（取得焦點時呼叫）。
+    void SyncUserData() noexcept;
+    // 私密欄位（密碼）：不學習。
+    void SetPrivate(bool privateField) noexcept;
+    // 把引擎累積的學習記錄寫進 journal。
+    void SaveJournal() noexcept;
+
+    // 釋放程序共用的詞庫與使用者快照（DLL 卸載時呼叫）。
     static void ReleaseSharedDict() noexcept;
 
 private:
     explicit CoreEngine(FcEngine* e) noexcept : engine_(e) {}
     FcEngine* engine_;
+    uint64_t userGeneration_ = 0;
 };
 
 // 把 Windows 虛擬鍵碼轉成引擎的按鍵（以美式鍵盤配置取字元）；

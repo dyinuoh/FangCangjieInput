@@ -38,6 +38,10 @@ public static extern bool MoveFileEx(string existing, string newName, int flags)
 '@
 $MOVEFILE_DELAY_UNTIL_REBOOT = 4
 
+# 方倉助手：結束執行、取消開機啟動（使用者資料 %LOCALAPPDATA%\FangCang 保留）。
+Get-Process FangCang -ErrorAction SilentlyContinue | Stop-Process -Force
+Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name FangCang -ErrorAction SilentlyContinue
+
 foreach ($t in $targets) {
     $dll = Join-Path $t.Dir 'FangCang.dll'
     if (Test-Path $dll) {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "TextService.h"
 
+#include <inputscope.h>
+
 #include <new>
 
 #include "DisplayAttribute.h"
@@ -8,7 +10,6 @@
 #include "Globals.h"
 #include "LangBarButton.h"
 #include "Log.h"
-#include "Probe.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -37,6 +38,42 @@ uint32_t ConversionToMode(DWORD conv) {
 
 bool CtrlOrAltDown() {
     return (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000);
+}
+
+// {1713DD5A-68E7-4A5B-9AF6-592A595C778D}（InputScope.h 的 GUID_PROP_INPUTSCOPE）。
+constexpr GUID kPropInputScope = {0x1713dd5a, 0x68e7, 0x4a5b, {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
+
+// 欄位的 InputScope 是密碼類（不學習）。
+bool IsPasswordField(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
+    ComPtr<ITfReadOnlyProperty> prop;
+    if (FAILED(ctx->GetAppProperty(kPropInputScope, &prop)) || !prop) return false;
+    VARIANT v;
+    VariantInit(&v);
+    bool password = false;
+    if (SUCCEEDED(prop->GetValue(ec, range, &v)) && v.vt == VT_UNKNOWN && v.punkVal) {
+        ComPtr<ITfInputScope> scope;
+        InputScope* scopes = nullptr;
+        UINT count = 0;
+        if (SUCCEEDED(v.punkVal->QueryInterface(IID_PPV_ARGS(&scope))) &&
+            SUCCEEDED(scope->GetInputScopes(&scopes, &count)) && scopes) {
+            for (UINT i = 0; i < count; ++i) {
+                switch (scopes[i]) {
+                case IS_PASSWORD:
+                case IS_NUMERIC_PASSWORD:
+                case IS_NUMERIC_PIN:
+                case IS_ALPHANUMERIC_PIN:
+                case IS_ALPHANUMERIC_PIN_SET:
+                    password = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+            CoTaskMemFree(scopes);
+        }
+    }
+    VariantClear(&v);
+    return password;
 }
 
 }  // namespace
@@ -146,8 +183,6 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     SyncModeToSystem();
     AdviseCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, &openCloseCookie_);
     AdviseCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, &conversionCookie_);
-
-    ProbeJournalWrite();
     return S_OK;
     FC_COM_GUARD_END(E_FAIL)
 }
@@ -187,6 +222,7 @@ STDMETHODIMP TextService::Deactivate() {
             threadMgrSinkCookie_ = TF_INVALID_COOKIE;
         }
     }
+    if (engine_) engine_->SaveJournal();  // 停用前把還沒寫出的學習記錄寫完
     engine_.reset();
     threadMgr_.Reset();
     clientId_ = TF_CLIENTID_NULL;
@@ -204,7 +240,11 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
     FC_COM_GUARD_BEGIN
     // 焦點換到別的文件：送出已選好的字，放棄打到一半的碼。
     CommitPending(/*allowAsync=*/true);
-    if (engine_) engine_->Reset();
+    if (engine_) {
+        engine_->Reset();
+        // 方倉助手可能改了選項或產生了新的使用者詞庫快照。
+        engine_->SyncUserData();
+    }
     shiftAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
@@ -306,6 +346,7 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfCompo
     std::wstring keep;
     if (engine_) {
         engine_->Flush();
+        engine_->SaveJournal();
         keep = engine_->TakeCommit();
     }
     if (composition_ && pComposition == composition_.Get()) {
@@ -477,6 +518,7 @@ void TextService::UnadviseCompartment(REFGUID guid, DWORD* cookie) {
 
 HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
     if (!engine_ || !ctx) return E_UNEXPECTED;
+    engine_->SaveJournal();
     // 在要求 edit session 的這一刻取快照；非同步 session 晚點執行也用這份內容。
     const std::wstring commit = engine_->TakeCommit();
     const PreeditState preedit = engine_->PreeditDetail();
@@ -519,6 +561,7 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
 void TextService::CommitPending(bool allowAsync) {
     if (!engine_) return;
     engine_->Flush();
+    engine_->SaveJournal();
     if (compositionContext_) {
         UpdateDocument(compositionContext_.Get(), allowAsync);
     } else {
@@ -608,6 +651,7 @@ HRESULT TextService::StartComposition(TfEditCookie ec, ITfContext* ctx) {
 
     composition_ = composition;
     compositionContext_ = ctx;
+    if (engine_) engine_->SetPrivate(IsPasswordField(ec, ctx, range.Get()));
 
     TF_SELECTION sel{};
     sel.range = range.Get();

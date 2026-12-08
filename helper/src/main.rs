@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! 方倉助手（FangCang.exe）：常駐在通知區域，定時合併各程式的學習記錄；
+//! 視窗裡可以改選項、管理使用者詞、匯入匯出、清除學習資料。
+//!
+//! 命令列：
+//!   FangCang.exe                 開啟視窗（已在執行時叫出原本的視窗）
+//!   FangCang.exe --background    只放在通知區域（開機啟動用）
+//!   FangCang.exe --merge         合併一次學習記錄並產生快照後結束（結束代碼 0 = 成功）
+//!   --user-dir <資料夾>          使用者資料夾（預設 %LOCALAPPDATA%\FangCang）
+//!   --system <system.fcd>        系統詞庫（預設為程式旁的 data\system.fcd）
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod win;
+
+use std::path::PathBuf;
+
+/// 命令列參數。
+#[derive(Debug, Default)]
+pub struct Args {
+    pub merge: bool,
+    pub background: bool,
+    pub user_dir: Option<PathBuf>,
+    pub system: Option<PathBuf>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--merge" => a.merge = true,
+            "--background" => a.background = true,
+            "--user-dir" => a.user_dir = it.next().map(PathBuf::from),
+            "--system" => a.system = it.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    a
+}
+
+/// 使用者資料夾：--user-dir、環境變數 FANGCANG_USER_DIR，或 %LOCALAPPDATA%\FangCang。
+pub fn user_dir(args: &Args) -> PathBuf {
+    if let Some(d) = &args.user_dir {
+        return d.clone();
+    }
+    if let Some(d) = std::env::var_os("FANGCANG_USER_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("FangCang")
+}
+
+/// 系統詞庫：--system，或程式旁的 data\system.fcd。
+pub fn system_dict_path(args: &Args) -> PathBuf {
+    if let Some(p) = &args.system {
+        return p.clone();
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.parent().map(|d| d.join("data").join("system.fcd")).unwrap_or_default()
+}
+
+/// 讓商店程式（AppContainer）內的輸入法也能寫入學習記錄、讀取快照：
+/// 授權 ALL APPLICATION PACKAGES（S-1-15-2-1）修改使用者資料夾（子項目繼承）。
+pub fn grant_app_containers(dir: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", "*S-1-15-2-1:(OI)(CI)M", "/Q"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+fn run_merge(args: &Args) -> i32 {
+    use fangcang_helper::merge::{self, Paths};
+    use fangcang_helper::store::Store;
+    let paths = Paths::new(user_dir(args));
+    let result = (|| {
+        merge::ensure_dirs(&paths)?;
+        grant_app_containers(&paths.dir);
+        let system = merge::load_system(&system_dict_path(args))?;
+        let mut store = Store::open(&paths.db())?;
+        merge::merge(&paths, &mut store, &system, true)
+    })();
+    match result {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let args = parse_args();
+    if args.merge {
+        std::process::exit(run_merge(&args));
+    }
+    #[cfg(windows)]
+    std::process::exit(ui::run(args));
+    #[cfg(not(windows))]
+    {
+        eprintln!("方倉助手只支援 Windows。");
+        std::process::exit(1);
+    }
+}

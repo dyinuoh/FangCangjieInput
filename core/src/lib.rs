@@ -7,6 +7,7 @@
 
 pub mod engine;
 pub mod fcd;
+pub mod learn;
 pub mod ffi;
 pub mod punct;
 pub mod radicals;

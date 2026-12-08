@@ -26,6 +26,18 @@ cargo run --release -p dictc -- import-words --freq phrase.occ -o data/words.tsv
 - 頻率為該字在 phrase.occ 中的單字次數；查不到的字（多為罕用字與簡化字）為 0，排在同碼的有頻率字之後。
 - 同碼同字的重複條目在編譯 system.fcd 時合併，實際收錄 17,570 筆。
 
+## 程式使用的第三方元件
+
+方倉助手 `FangCang.exe` 靜態連結下列元件（輸入法 DLL 不含這些元件）：
+
+| 元件 | 版本 | 授權 | 用途 |
+| --- | --- | --- | --- |
+| [SQLite](https://sqlite.org/)（經 libsqlite3-sys 的 `bundled` 編入） | libsqlite3-sys 0.35 | 公有領域 | 使用者資料庫 `user.db` |
+| [rusqlite](https://github.com/rusqlite/rusqlite) | 0.37 | MIT | SQLite 的 Rust 介面 |
+| [windows-sys](https://github.com/microsoft/windows-rs) | 0.61 | MIT 或 Apache-2.0 | Win32 API 宣告 |
+
+以上授權皆與 GPL-3.0 相容；發佈安裝程式時一併附上各自的授權文字（M4 安裝程式處理）。
+
 ## 之後要加入的資料（見 docs/design/選詞系統設計-v0.1.md）
 
 - 倉頡五代碼表：rime-cangjie（資料檔標 GPL、repo 為 LGPL-3.0），加入前核對並記錄於此。

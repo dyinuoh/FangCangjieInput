@@ -49,6 +49,85 @@ std::string Utf8(const std::wstring& w) {
     return s;
 }
 
+// ---- 測試用的使用者資料與選項：不碰使用者自己的設定與學習資料 ----
+
+std::wstring g_userDir;     // FANGCANG_USER_DIR
+std::wstring g_optionsKey;  // FANGCANG_OPTIONS_KEY（HKCU 之下）
+std::wstring g_exeDir;
+
+void SetTestOption(const wchar_t* name, DWORD value) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, g_optionsKey.c_str(), name, REG_DWORD, &value, sizeof(value));
+}
+
+void SetupTestEnvironment() {
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    g_exeDir = buf;
+    g_exeDir = g_exeDir.substr(0, g_exeDir.find_last_of(L'\\') + 1);
+
+    DWORD n = GetEnvironmentVariableW(L"FANGCANG_USER_DIR", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        g_userDir = buf;
+    } else {
+        GetTempPathW(MAX_PATH, buf);
+        g_userDir = std::wstring(buf) + L"FangCangTipTest-" + std::to_wstring(GetCurrentProcessId());
+        SetEnvironmentVariableW(L"FANGCANG_USER_DIR", g_userDir.c_str());
+    }
+    g_optionsKey = L"Software\\FangCang\\TipTest-" + std::to_wstring(GetCurrentProcessId());
+    SetEnvironmentVariableW(L"FANGCANG_OPTIONS_KEY", g_optionsKey.c_str());
+    // 預設值，但先不學習：前面的測試要的是固定的排序。
+    SetTestOption(L"Learning", 0);
+}
+
+void CleanupTestEnvironment() { RegDeleteTreeW(HKEY_CURRENT_USER, g_optionsKey.c_str()); }
+
+// 讀出所有學習記錄檔（journal\*.log）。
+std::string ReadJournal() {
+    std::string out;
+    std::wstring dir = g_userDir + L"\\journal\\";
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW((dir + L"*.log").c_str(), &fd);
+    if (find == INVALID_HANDLE_VALUE) return out;
+    do {
+        HANDLE h = CreateFileW((dir + fd.cFileName).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        char chunk[4096];
+        DWORD got = 0;
+        while (ReadFile(h, chunk, sizeof(chunk), &got, nullptr) && got > 0) out.append(chunk, got);
+        CloseHandle(h);
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return out;
+}
+
+// 以方倉助手（環境變數 FANGCANG_HELPER）合併學習記錄；沒有設定時略過。
+bool RunHelperMerge() {
+    wchar_t helper[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"FANGCANG_HELPER", helper, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        std::printf("       （沒有設定 FANGCANG_HELPER，略過方倉助手合併的測試）\n");
+        return false;
+    }
+    std::wstring cmd = L"\"" + std::wstring(helper) + L"\" --merge --user-dir \"" + g_userDir +
+                       L"\" --system \"" + g_exeDir + L"data\\system.fcd\"";
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    bool ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                             &si, &pi) != FALSE;
+    DWORD code = 1;
+    if (ok) {
+        WaitForSingleObject(pi.hProcess, 30000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Check(ok && code == 0, "方倉助手合併學習記錄");
+    DWORD attrs = GetFileAttributesW((g_userDir + L"\\user.snap").c_str());
+    Check(attrs != INVALID_FILE_ATTRIBUTES, "產生 user.snap");
+    return ok && code == 0 && attrs != INVALID_FILE_ATTRIBUTES;
+}
+
 // 把 DLL 的 OutputDebugString 訊息印到主控台，方便看失敗原因。
 LONG CALLBACK ShowDebugStrings(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD* r = info->ExceptionRecord;
@@ -917,6 +996,29 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     expect += L"我";
     Check(store->text == expect && !composing(), "停用時送出已選的字");
     Check(uiSink->begins == uiSink->ends, "每個 BeginUIElement 都有 EndUIElement");
+
+    // ---- 自動學習：手動選字寫入學習記錄 → 方倉助手合併成快照 → 新的引擎載入 ----
+    SetTestOption(L"Learning", 1);
+    Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "開啟學習後重新啟用");
+    press('S'); press('U');
+    c = candidates();
+    Check(!c.empty() && c[0] == L"已", "學習前 su 的首選是「已」");
+    press('2');
+    commit();
+    expect += L"己";
+    Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "手動選「己」後停用");
+    std::string journal = ReadJournal();
+    Check(journal.find("\tp\t3\tsu\t" + Utf8(L"己") + "\n") != std::string::npos, "學習記錄有「su → 己」的選字");
+    Check(journal.find("\tp\t3\thqi\t") == std::string::npos, "直接按空白取首選不記錄");
+
+    if (RunHelperMerge()) {
+        Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "合併後重新啟用");
+        press('S'); press('U');
+        c = candidates();
+        Check(!c.empty() && c[0] == L"己", "新的引擎從快照學到 su 首選「己」");
+        press(VK_ESCAPE);
+        Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "再次停用");
+    }
     std::printf("       最後文件：%s\n", Utf8(store->text).c_str());
 
     keys.Reset();
@@ -944,6 +1046,7 @@ int wmain() {
     SetConsoleOutputCP(CP_UTF8);
     AddVectoredExceptionHandler(1, ShowDebugStrings);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
+    SetupTestEnvironment();
 
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -963,6 +1066,7 @@ int wmain() {
     TestComObject(getClassObject, canUnload);
     TestTyping(getClassObject);
 
+    CleanupTestEnvironment();
     CoUninitialize();
     std::printf("\n%s（%d 項失敗）\n", g_failures ? "測試失敗" : "全部通過", g_failures);
     return g_failures ? 1 : 0;

@@ -42,7 +42,7 @@
     <ClCompile Include="src\LangBarButton.cpp" />
     <ClCompile Include="src\DisplayAttribute.cpp" />
     <ClCompile Include="src\Dll.cpp" />
-    <ClCompile Include="src\Probe.cpp" />
+    <ClCompile Include="src\UserStore.cpp" />
     <ClCompile Include="src\Register.cpp" />
     <ClCompile Include="src\TextService.cpp" />
   </ItemGroup>
@@ -57,7 +57,7 @@
     <ClInclude Include="src\EditSession.h" />
     <ClInclude Include="src\Globals.h" />
     <ClInclude Include="src\Log.h" />
-    <ClInclude Include="src\Probe.h" />
+    <ClInclude Include="src\UserStore.h" />
     <ClInclude Include="src\Register.h" />
     <ClInclude Include="src\TextService.h" />
   </ItemGroup>

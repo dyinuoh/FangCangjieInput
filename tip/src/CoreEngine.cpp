@@ -3,6 +3,7 @@
 
 #include "Globals.h"
 #include "Log.h"
+#include "UserStore.h"
 
 namespace fc {
 namespace {
@@ -60,7 +61,11 @@ FcDict* LoadDictFromFile(const std::wstring& file) {
 }
 
 // 使用者選項：HKCU\Software\FangCang 下的 DWORD 值（沒有設定就用預設值）。
+// 環境變數 FANGCANG_OPTIONS_KEY 可改用別的機碼（整合測試用，不受使用者自己的設定影響）。
 void ApplyUserOptions(FcEngine* e) {
+    wchar_t key[256] = L"Software\\FangCang";
+    DWORD n = GetEnvironmentVariableW(L"FANGCANG_OPTIONS_KEY", key, ARRAYSIZE(key));
+    if (n == 0 || n >= ARRAYSIZE(key)) wcscpy_s(key, L"Software\\FangCang");
     static const struct {
         const wchar_t* name;
         uint32_t option;
@@ -69,10 +74,11 @@ void ApplyUserOptions(FcEngine* e) {
         {L"Association", FC_OPT_ASSOCIATION},
         {L"WordRule", FC_OPT_WORD_RULE},
         {L"CharFirst", FC_OPT_CHAR_FIRST},
+        {L"Learning", FC_OPT_LEARNING},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);
-        if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\FangCang", o.name, RRF_RT_REG_DWORD, nullptr, &v,
+        if (RegGetValueW(HKEY_CURRENT_USER, key, o.name, RRF_RT_REG_DWORD, nullptr, &v,
                          &size) == ERROR_SUCCESS)
             fc_engine_set_option(e, o.option, v);
     }
@@ -107,10 +113,30 @@ std::unique_ptr<CoreEngine> CoreEngine::Create() noexcept {
     if (!g_dict) return nullptr;
     FcEngine* e = fc_engine_new(g_dict);
     if (!e) return nullptr;
-    ApplyUserOptions(e);
     std::unique_ptr<CoreEngine> p(new (std::nothrow) CoreEngine(e));
-    if (!p) fc_engine_free(e);
+    if (!p) {
+        fc_engine_free(e);
+        return nullptr;
+    }
+    p->SyncUserData();
     return p;
+}
+
+void CoreEngine::SyncUserData() noexcept {
+    ApplyUserOptions(engine_);
+    SyncUserDict(engine_, &userGeneration_);
+}
+
+void CoreEngine::SetPrivate(bool privateField) noexcept { fc_engine_set_private(engine_, privateField ? 1 : 0); }
+
+void CoreEngine::SaveJournal() noexcept {
+    size_t n = fc_engine_take_journal(engine_, nullptr, 0);
+    if (n == 0) return;
+    try {
+        std::string s(n, '\0');
+        if (fc_engine_take_journal(engine_, reinterpret_cast<uint8_t*>(s.data()), n) == n) AppendJournal(s);
+    } catch (...) {
+    }
 }
 
 CoreEngine::~CoreEngine() { fc_engine_free(engine_); }
@@ -198,6 +224,7 @@ void CoreEngine::ReleaseSharedDict() noexcept {
         CloseHandle(g_dictMapping);
         g_dictMapping = nullptr;
     }
+    ReleaseUserStore();
 }
 
 namespace {

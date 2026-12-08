@@ -50,11 +50,19 @@ try {
         & (Join-Path $root 'target\release\dictc.exe') build --cangjie3 data\cangjie3.tsv --words data\words.tsv -o build\data\system.fcd
     }
 
+    Invoke-Step '建置方倉助手 FangCang.exe' {
+        cargo build --release --quiet -p fangcang-helper
+    }
+
     $msbuild = Find-MSBuild
     foreach ($p in $Platforms) {
         $msPlatform = if ($p -eq 'x86') { 'Win32' } else { $p }
         Invoke-Step "建置 TSF DLL（$p $Configuration）" {
             & $msbuild tip\FangCang.Tip.vcxproj -nologo -v:minimal -m "-p:Configuration=$Configuration" "-p:Platform=$msPlatform"
+        }
+        # 方倉助手只有 x64 版（Win11 沒有 32 位元版本；ARM64 執行 x64 程式）。
+        if ($p -eq 'x64') {
+            Copy-Item (Join-Path $root 'target\release\FangCang.exe') (Join-Path $root "build\x64\$Configuration\FangCang.exe") -Force
         }
         if ($SkipTests) { continue }
 
@@ -67,7 +75,15 @@ try {
             & $msbuild tip\FangCang.Tests.vcxproj -nologo -v:minimal "-p:Configuration=$Configuration" "-p:Platform=$msPlatform"
         }
         Invoke-Step "執行整合測試（$p）" {
-            & (Join-Path $root "build\$p\$Configuration\FangCangTipTest.exe")
+            # 學習記錄寫到暫存資料夾；用方倉助手合併，測試快照的載入。
+            $env:FANGCANG_USER_DIR = Join-Path ([IO.Path]::GetTempPath()) "FangCangTipTest-$p"
+            $env:FANGCANG_HELPER = Join-Path $root 'target\release\FangCang.exe'
+            Remove-Item $env:FANGCANG_USER_DIR -Recurse -Force -ErrorAction SilentlyContinue
+            try {
+                & (Join-Path $root "build\$p\$Configuration\FangCangTipTest.exe")
+            } finally {
+                Remove-Item Env:FANGCANG_USER_DIR, Env:FANGCANG_HELPER -ErrorAction SilentlyContinue
+            }
         }
     }
     Write-Host "完成。輸出在 build\<平台>\$Configuration\" -ForegroundColor Green

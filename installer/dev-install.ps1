@@ -57,6 +57,14 @@ foreach ($t in $targets) {
         Copy-Item $dll $destDll
     }
     Copy-Item $dict (Join-Path $t.Dest 'data\system.fcd') -Force
+    # 方倉助手（只有 x64 版）：執行中時先關掉再覆蓋。
+    $helper = Join-Path $src 'FangCang.exe'
+    if (Test-Path $helper) {
+        Get-Process FangCang -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Milliseconds 300
+        Copy-Item $helper (Join-Path $t.Dest 'FangCang.exe') -Force
+        Write-Host "  已複製方倉助手：$(Join-Path $t.Dest 'FangCang.exe')"
+    }
 
     $p = Start-Process $t.RegSvr -ArgumentList '/s', "`"$destDll`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "$($t.Arch) 註冊失敗（regsvr32 結束代碼 $($p.ExitCode)）" }

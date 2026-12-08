@@ -17,6 +17,14 @@
 //!
 //! 組字區關閉時，選字即送出（M1 的打法），聯想詞照常顯示。
 //!
+//! M3 使用者學習（見 [`crate::learn`]）：
+//! - 手動選字（不是直接用空白或 1 選首選）讓該字詞加分，並記為該碼的「上次選擇」，下次排第一。
+//! - 學過的詞不受「單字全碼優先」限制，和單字一起依分數排。
+//! - 逐字連打 2～4 個字（中間沒有標點、刪除、移動游標或超過 3 秒停頓），14 天內第二次出現就造成新詞。
+//! - 聯想詞先列使用者接續紀錄與使用者詞，再列詞庫的詞。
+//! - 學到的東西寫成學習記錄（[`Engine::take_journal`]），由文字服務寫檔、方倉助手合併。
+//!   學習關閉或私密欄位（密碼）時什麼都不學、不記。
+//!
 //! 其他規則同 M1：沒在組字時標點輸出中文標點、`` ` `` 開啟符號選單；
 //! Shift+空白切換全半形；Ctrl、Alt 組合鍵一律放行；英文模式全部放行（全形時輸出全形）。
 //! 中英切換（單按 Shift）由文字服務偵測，呼叫 [`Engine::set_mode`]。
@@ -25,6 +33,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::fcd::{Dict, TableId};
+use crate::learn::{self, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
 use crate::punct;
 use crate::radicals;
 use crate::wordcode::Rule;
@@ -120,11 +129,13 @@ pub struct Options {
     pub word_rule: Rule,
     /// 單字全碼優先：完整單字碼的字排在詞之前。
     pub char_first: bool,
+    /// 從使用者的選擇學習。
+    pub learning: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { preedit: true, association: true, word_rule: Rule::FirstLast4, char_first: true }
+        Options { preedit: true, association: true, word_rule: Rule::FirstLast4, char_first: true, learning: true }
     }
 }
 
@@ -177,12 +188,30 @@ struct Segment {
     locked: bool,
     /// 標點：切斷詞，挑字不跨過它。
     breaker: bool,
+    /// 逐字打的單一漢字（連打造詞用）。
+    single: bool,
+    /// 緊接在前一個逐字打的字之後放入（沒有停頓、刪除或移動游標）。
+    chain: bool,
 }
 
 impl Segment {
     fn fixed(text: String, breaker: bool) -> Self {
-        Segment { options: vec![(text.clone(), 0)], text, code: String::new(), locked: true, breaker }
+        Segment {
+            options: vec![(text.clone(), 0)],
+            text,
+            code: String::new(),
+            locked: true,
+            breaker,
+            single: false,
+            chain: false,
+        }
     }
+}
+
+fn system_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// 一個按鍵造成的動作。先決定、再執行，讓 test_key 不必改變狀態。
@@ -230,6 +259,18 @@ pub struct Engine {
     commit: String,
     /// 最後送出的中文（最多兩字），組字區空的時候拿來找聯想詞。
     last_commit: String,
+    user: UserData,
+    clock: Box<dyn Fn() -> u64>,
+    /// 還沒交給文字服務的學習記錄（每筆一行）。
+    journal: String,
+    /// 私密欄位（密碼）：不學習。
+    private: bool,
+    /// 連打造詞：上一個放入的段是不是逐字打的字、什麼時候、之後是否刪除或移動過游標。
+    last_single: bool,
+    last_insert_ms: u64,
+    chain_broken: bool,
+    /// 已送出、還在累積的連打字串（組字區關閉時跨多次送出）。
+    run: String,
 }
 
 fn is_wildcard(c: char) -> bool {
@@ -277,6 +318,114 @@ impl Engine {
             panel: Panel::Closed,
             commit: String::new(),
             last_commit: String::new(),
+            user: UserData::default(),
+            clock: Box::new(system_clock),
+            journal: String::new(),
+            private: false,
+            last_single: false,
+            last_insert_ms: 0,
+            chain_broken: false,
+            run: String::new(),
+        }
+    }
+
+    // ---- 使用者學習 ----
+
+    /// 換上使用者詞庫快照（user.snap）；None 表示沒有。
+    pub fn set_user_dict(&mut self, snap: Option<Arc<Dict>>) {
+        self.user.set_snapshot(snap);
+        if self.panel == Panel::Code {
+            self.refresh_candidates();
+        }
+    }
+
+    /// 私密欄位（例如密碼）：不學習、不寫學習記錄。
+    pub fn set_private(&mut self, private: bool) {
+        if private {
+            self.run.clear();
+        }
+        self.private = private;
+    }
+
+    /// 換掉時鐘（Unix 毫秒），測試用。
+    pub fn set_clock(&mut self, clock: Box<dyn Fn() -> u64>) {
+        self.clock = clock;
+    }
+
+    /// 取走累積的學習記錄（UTF-8，每筆一行）。
+    pub fn take_journal(&mut self) -> String {
+        std::mem::take(&mut self.journal)
+    }
+
+    /// 目前累積、還沒取走的學習記錄。
+    pub fn journal(&self) -> &str {
+        &self.journal
+    }
+
+    fn learning(&self) -> bool {
+        self.opts.learning && !self.private
+    }
+
+    fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    fn record(&mut self, ev: Option<Event>) {
+        if let Some(e) = ev {
+            self.journal.push_str(&e.to_line());
+        }
+    }
+
+    fn learn_pick(&mut self, code: &str, text: &str) {
+        if self.learning() {
+            let now = self.now();
+            let ev = self.user.pick(self.table, code, text, now);
+            self.record(ev);
+        }
+    }
+
+    fn learn_follow(&mut self, prev: &str, next: &str) {
+        if self.learning() && !prev.is_empty() {
+            let now = self.now();
+            let ev = self.user.follow(prev, next, now);
+            self.record(ev);
+        }
+    }
+
+    /// 結束累積中的連打字串，長度合適就交給學習。
+    fn finish_run(&mut self) {
+        let run = std::mem::take(&mut self.run);
+        if self.learning() && (learn::MIN_RUN..=learn::MAX_RUN).contains(&run.chars().count()) {
+            let now = self.now();
+            let dict = Arc::clone(&self.dict);
+            let ev = self.user.run(&dict, self.table, &run, now);
+            self.record(ev);
+        }
+    }
+
+    /// 刪除、移動游標等：下一個放入的字不算接續。
+    fn break_chain(&mut self) {
+        self.chain_broken = true;
+        if self.segments.is_empty() {
+            self.finish_run();
+        }
+    }
+
+    /// 放入了不是逐字打的東西（標點、詞、聯想詞）。
+    fn not_single(&mut self) {
+        self.last_single = false;
+        if self.segments.is_empty() {
+            self.finish_run();
+        }
+    }
+
+    /// 游標前（或最後送出的）最後一個漢字，作為接續紀錄的「前」。
+    fn prev_han(&self) -> String {
+        if self.segments.is_empty() {
+            han_tail(&self.last_commit, 1)
+        } else {
+            let before: String = self.segments[..self.cursor.min(self.segments.len())].iter().map(|s| s.text.as_str()).collect();
+            han_tail(&before, 1)
         }
     }
 
@@ -312,12 +461,7 @@ impl Engine {
 
     /// 詞碼表：依主碼表與構詞規則。
     fn words_table(&self) -> TableId {
-        match (self.table, self.opts.word_rule) {
-            (TableId::Cangjie5, Rule::FirstLast4) => TableId::Words5R1,
-            (TableId::Cangjie5, Rule::Rime5) => TableId::Words5R2,
-            (_, Rule::FirstLast4) => TableId::Words3R1,
-            (_, Rule::Rime5) => TableId::Words3R2,
-        }
+        learn::words_table(self.table, self.opts.word_rule)
     }
 
     pub fn mode(&self) -> Mode {
@@ -332,6 +476,7 @@ impl Engine {
                 self.insert(Segment::fixed(raw, true));
             }
             self.commit_segments();
+            self.finish_run();
             self.close_panel();
         }
         self.mode = mode;
@@ -445,6 +590,8 @@ impl Engine {
         self.cursor = 0;
         self.commit.clear();
         self.last_commit.clear();
+        self.run.clear();
+        self.last_single = false;
         self.close_panel();
     }
 
@@ -454,6 +601,8 @@ impl Engine {
         self.code.clear();
         self.close_panel();
         self.commit_segments();
+        self.finish_run();
+        self.last_single = false;
         self.last_commit.clear();
     }
 
@@ -519,9 +668,29 @@ impl Engine {
                 out.push(w);
             }
         }
-        if !self.opts.char_first {
-            // 字與詞一起依頻率排；sort_by 是穩定排序，同頻維持原順序。
-            out.sort_by(|a, b| b.freq.cmp(&a.freq));
+        for (text, freq) in self.user.words_for_code(wt, code) {
+            if !out.iter().any(|c| c.text == text) {
+                out.push(item(&text, code.to_string(), CandidateKind::Word, freq));
+            }
+        }
+        // 排序：分數 = ln(頻率) + 學習加成。「單字全碼優先」時沒學過的詞排在字後面。
+        let now = self.now();
+        let mut keyed: Vec<(u8, f64, CandidateItem)> = out
+            .into_iter()
+            .map(|c| {
+                let u = self.user.usage(&c.text, now);
+                let tier = u8::from(self.opts.char_first && c.kind == CandidateKind::Word && u < 0.05);
+                (tier, (c.freq as f64 + 1.0).ln() + USAGE_WEIGHT * u, c)
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        out = keyed.into_iter().map(|(_, _, c)| c).collect();
+        // 這個碼上次選的字排第一。
+        if let Some(t) = self.user.last_choice(self.table, code) {
+            if let Some(pos) = out.iter().position(|c| c.text == t) {
+                let c = out.remove(pos);
+                out.insert(0, c);
+            }
         }
         if code.len() >= 3 {
             let mut n = 0;
@@ -572,6 +741,18 @@ impl Engine {
         if tail.chars().count() == 2 {
             prefixes.push(tail.chars().skip(1).collect());
         }
+        // 使用者的接續紀錄與使用者詞先列。
+        let now = self.now();
+        let mut user_items: Vec<String> =
+            self.user.follows(&han_tail(&tail, 1), now).into_iter().map(|(t, _)| t).collect();
+        for p in &prefixes {
+            user_items.extend(self.user.continuations(p));
+        }
+        for t in user_items {
+            if items.len() < MAX_ASSOC && t.chars().all(is_han) && !items.iter().any(|x| x.text == t) {
+                items.push(CandidateItem { text: t, code: String::new(), kind: CandidateKind::Association, freq: 0 });
+            }
+        }
         for p in prefixes {
             for c in self.dict.continuations(&p, MAX_ASSOC) {
                 if items.len() < MAX_ASSOC && c.text.chars().all(is_han) && !items.iter().any(|x| x.text == c.text) {
@@ -617,8 +798,23 @@ impl Engine {
 
     fn commit_segments(&mut self) {
         let text: String = self.segments.iter().map(|s| s.text.as_str()).collect();
-        self.segments.clear();
+        let segs = std::mem::take(&mut self.segments);
         self.cursor = 0;
+        // 連打造詞：逐字打、彼此接續的字連成一串。組字區開著時，送出就是一串的結尾；
+        // 關著時每個字各自送出，串接到下一次送出。
+        for seg in &segs {
+            if seg.single && seg.chain && !self.run.is_empty() {
+                self.run.push_str(&seg.text);
+            } else {
+                self.finish_run();
+                if seg.single {
+                    self.run = seg.text.clone();
+                }
+            }
+        }
+        if self.opts.preedit && !segs.is_empty() {
+            self.finish_run();
+        }
         if !text.is_empty() {
             self.push_commit(&text);
         }
@@ -675,9 +871,16 @@ impl Engine {
 
         let total = self.dict.total_freq().max(1) as f64;
         let lnp = |f: u32| ((f as f64 + 0.5) / total).ln();
-        let mut memo: HashMap<String, Option<u32>> = HashMap::new();
+        let now = self.now();
+        let mut memo: HashMap<String, Option<(u32, f64)>> = HashMap::new();
         let dict = Arc::clone(&self.dict);
-        let mut word = |s: &str| *memo.entry(s.to_string()).or_insert_with(|| dict.word_freq(s));
+        let user = &self.user;
+        // 字詞的頻率（系統詞庫或使用者詞）與含學習加成的分數。
+        let mut word = |s: &str| {
+            *memo.entry(s.to_string()).or_insert_with(|| {
+                dict.word_freq(s).or_else(|| user.word_freq(s)).map(|f| (f, lnp(f) + USAGE_WEIGHT * user.usage(s, now)))
+            })
+        };
 
         let counts: Vec<usize> = vars.iter().map(|&i| self.segments[i].options.len().min(MAX_OPTIONS)).collect();
         let mut choice = vec![0usize; vars.len()];
@@ -697,7 +900,7 @@ impl Engine {
                     None => {
                         texts.push(&seg.text);
                         let f = seg.options.iter().find(|o| o.0 == seg.text).map_or(0, |o| o.1);
-                        single.push(lnp(f.max(word(&seg.text).unwrap_or(0))));
+                        single.push(lnp(f.max(word(&seg.text).map_or(0, |w| w.0))));
                     }
                 }
             }
@@ -708,8 +911,8 @@ impl Engine {
                 dp[j] = dp[j - 1] + single[j - 1];
                 for g in 2..=MAX_GROUP.min(j) {
                     let w: String = texts[j - g..j].concat();
-                    if let Some(f) = word(&w) {
-                        dp[j] = dp[j].max(dp[j - g] + lnp(f));
+                    if let Some((_, score)) = word(&w) {
+                        dp[j] = dp[j].max(dp[j - g] + score);
                     }
                 }
             }
@@ -935,10 +1138,13 @@ impl Engine {
                 self.segments.clear();
                 self.cursor = 0;
                 self.close_panel();
+                self.run.clear();
+                self.break_chain();
             }
             Action::CommitRawCode => {
                 let raw = std::mem::take(&mut self.code);
                 self.close_panel();
+                self.not_single();
                 self.insert(Segment::fixed(raw, true));
                 self.commit_segments();
             }
@@ -949,6 +1155,7 @@ impl Engine {
             }
             Action::Choose(i, manual, then) => self.choose(i, manual, then),
             Action::Output(s) => {
+                self.not_single();
                 if self.opts.preedit && !self.segments.is_empty() {
                     self.insert(Segment::fixed(s, true));
                     self.enforce_limit();
@@ -991,9 +1198,14 @@ impl Engine {
             Action::ClosePanel => self.close_panel(),
             Action::CursorMove(d) => {
                 self.cursor = (self.cursor as isize + d).clamp(0, self.segments.len() as isize) as usize;
+                self.break_chain();
             }
-            Action::CursorTo(i) => self.cursor = i.min(self.segments.len()),
+            Action::CursorTo(i) => {
+                self.cursor = i.min(self.segments.len());
+                self.break_chain();
+            }
             Action::DeleteBefore => {
+                self.break_chain();
                 if self.cursor > 0 {
                     self.cursor -= 1;
                     self.segments.remove(self.cursor);
@@ -1003,6 +1215,7 @@ impl Engine {
                 }
             }
             Action::DeleteAfter => {
+                self.break_chain();
                 if self.cursor < self.segments.len() {
                     self.segments.remove(self.cursor);
                     if self.cursor > 0 {
@@ -1030,6 +1243,9 @@ impl Engine {
             Action::PickAssoc(i) => {
                 let Some(text) = self.candidates.get(i).map(|c| c.text.clone()) else { return };
                 self.close_panel();
+                let prev = self.prev_han();
+                self.learn_follow(&prev, &text);
+                self.not_single();
                 if self.opts.preedit && !self.segments.is_empty() {
                     self.insert(Segment::fixed(text, false));
                     self.enforce_limit();
@@ -1047,9 +1263,16 @@ impl Engine {
         match self.panel {
             Panel::Segment(s) => {
                 self.close_panel();
+                let mut learned = None;
                 if let Some(seg) = self.segments.get_mut(s) {
+                    if seg.text != cand.text {
+                        learned = Some((seg.code.clone(), cand.text.clone()));
+                    }
                     seg.text = cand.text;
                     seg.locked = true;
+                }
+                if let Some((code, text)) = learned {
+                    self.learn_pick(&code, &text);
                 }
                 // 改了一個字，後面的字可能因此組成詞。
                 if s + 1 < self.segments.len() {
@@ -1058,6 +1281,7 @@ impl Engine {
             }
             Panel::Symbols => {
                 self.close_panel();
+                self.not_single();
                 if self.opts.preedit && !self.segments.is_empty() {
                     self.insert(Segment::fixed(cand.text, true));
                     self.enforce_limit();
@@ -1071,9 +1295,30 @@ impl Engine {
                 self.close_panel();
                 let auto = !manual && matches!(cand.kind, CandidateKind::Char | CandidateKind::Word);
                 let options = if auto { Self::segment_options(&cands) } else { vec![(cand.text.clone(), cand.freq)] };
-                let at = self.insert(Segment { text: cand.text, code, options, locked: !auto, breaker: false });
+                // 手動選了不是第一個的候選才學（直接選首選不加分，避免首選自我強化）。
+                if manual && i > 0 {
+                    let prev = self.prev_han();
+                    self.learn_pick(&cand.code, &cand.text);
+                    self.learn_follow(&prev, &cand.text);
+                }
+                let now = self.now();
+                let single =
+                    cand.kind == CandidateKind::Char && cand.text.chars().count() == 1 && cand.text.chars().all(is_han);
+                let chain = single
+                    && self.last_single
+                    && !self.chain_broken
+                    && self.cursor >= self.segments.len()
+                    && now.saturating_sub(self.last_insert_ms) <= RUN_GAP_MS;
+                if !single {
+                    self.not_single();
+                }
+                self.last_single = single;
+                self.last_insert_ms = now;
+                self.chain_broken = false;
+                let at = self.insert(Segment { text: cand.text, code, options, locked: !auto, breaker: false, single, chain });
                 self.auto_select(at);
                 if let Some(p) = &then {
+                    self.last_single = false;
                     self.insert(Segment::fixed(p.clone(), true));
                 }
                 self.enforce_limit();
@@ -1783,5 +2028,253 @@ mod tests {
         assert_eq!(han_tail("台灣大", 2), "灣大");
         assert_eq!(han_tail("台，", 2), "");
         assert_eq!(han_tail("", 2), "");
+    }
+
+    // ---- M3 使用者學習 ----
+
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// 預設選項、時鐘可控（Unix 毫秒）。
+    fn learner() -> (Engine, Rc<Cell<u64>>) {
+        let mut e = m2();
+        let t = Rc::new(Cell::new(1_700_000_000_000u64));
+        let tc = Rc::clone(&t);
+        e.set_clock(Box::new(move || tc.get()));
+        (e, t)
+    }
+
+    fn tick(t: &Cell<u64>, ms: u64) {
+        t.set(t.get() + ms);
+    }
+
+    fn journal_kinds(e: &mut Engine) -> Vec<String> {
+        e.take_journal()
+            .lines()
+            .map(|l| {
+                let ev = Event::parse(l).expect(l);
+                match ev {
+                    Event::Pick { code, text, .. } => format!("p {code} {text}"),
+                    Event::Follow { prev, next, .. } => format!("f {prev} {next}"),
+                    Event::Run { text, .. } => format!("r {text}"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn manual_pick_becomes_first_next_time() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已", "己", "巳"]);
+        type_str(&mut e, "2");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "己");
+        assert_eq!(journal_kinds(&mut e), ["p su 己"]);
+        close_assoc(&mut e);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["己", "已", "巳"]);
+        // 直接以空白選首選：不學。
+        key(&mut e, Key::Space);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "己");
+        assert!(e.take_journal().is_empty());
+    }
+
+    #[test]
+    fn moving_highlight_then_space_counts_as_manual() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        type_str(&mut e, "su");
+        key(&mut e, Key::Down);
+        key(&mut e, Key::Down);
+        key(&mut e, Key::Space);
+        // 「巳」手動選，鎖定，不被自動挑字改成「己」。
+        assert_eq!(e.preedit(), "自巳");
+        assert_eq!(journal_kinds(&mut e), ["p su 巳", "f 自 巳"]);
+    }
+
+    #[test]
+    fn editing_a_segment_is_learned() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        key(&mut e, Key::Left);
+        key(&mut e, Key::Down);
+        key(&mut e, Key::Down);
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "己");
+        assert_eq!(journal_kinds(&mut e), ["p su 己"]);
+    }
+
+    #[test]
+    fn learned_word_beats_char_first() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "onmk");
+        assert_eq!(texts(&e), ["侯", "今天"]);
+        type_str(&mut e, "2");
+        clear(&mut e);
+        e.take_journal();
+        type_str(&mut e, "onmk");
+        assert_eq!(texts(&e)[0], "今天");
+    }
+
+    /// 逐字打 中（l）天（mk）後送出。
+    fn type_zhong_tian(e: &mut Engine, t: &Cell<u64>, gap_ms: u64) {
+        type_str(e, "l");
+        key(e, Key::Space);
+        close_assoc(e);
+        tick(t, gap_ms);
+        type_str(e, "mk");
+        key(e, Key::Space);
+        close_assoc(e);
+        key(e, Key::Enter);
+        take(e);
+        close_assoc(e);
+    }
+
+    #[test]
+    fn typing_the_same_chars_twice_makes_a_word() {
+        let (mut e, t) = learner();
+        type_zhong_tian(&mut e, &t, 500);
+        assert_eq!(journal_kinds(&mut e), ["r 中天"]);
+        type_str(&mut e, "llmk");
+        assert!(!texts(&e).contains(&"中天"));
+        clear(&mut e);
+        tick(&t, 60_000);
+        type_zhong_tian(&mut e, &t, 500);
+        assert_eq!(journal_kinds(&mut e), ["r 中天"]);
+        type_str(&mut e, "llmk");
+        assert_eq!(texts(&e), ["中天"]);
+        clear(&mut e);
+        // 新詞可以用來自動挑字與聯想。
+        type_str(&mut e, "l");
+        key(&mut e, Key::Space);
+        assert!(texts(&e).contains(&"天"));
+    }
+
+    #[test]
+    fn pauses_and_edits_break_a_run() {
+        let (mut e, t) = learner();
+        // 停頓超過 3 秒。
+        type_zhong_tian(&mut e, &t, 3_500);
+        assert!(e.take_journal().is_empty());
+        // 中間移動游標。
+        type_str(&mut e, "l");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        key(&mut e, Key::Left);
+        key(&mut e, Key::Right);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        key(&mut e, Key::Enter);
+        assert!(e.take_journal().is_empty());
+        close_assoc(&mut e);
+        // 五個字以上不學；已經是詞的也不學。
+        for c in ["l", "mk", "l", "mk", "l"] {
+            type_str(&mut e, c);
+            key(&mut e, Key::Space);
+            close_assoc(&mut e);
+        }
+        key(&mut e, Key::Enter);
+        close_assoc(&mut e);
+        for c in ["l", "yk"] {
+            type_str(&mut e, c);
+            key(&mut e, Key::Space);
+            close_assoc(&mut e);
+        }
+        key(&mut e, Key::Enter);
+        assert!(e.take_journal().is_empty());
+    }
+
+    #[test]
+    fn runs_span_commits_when_preedit_is_off() {
+        let (mut e, t) = learner();
+        e.set_options(Options { preedit: false, ..Options::default() });
+        for c in ["l", "mk"] {
+            type_str(&mut e, c);
+            key(&mut e, Key::Space);
+            close_assoc(&mut e);
+            tick(&t, 200);
+        }
+        assert_eq!(take(&mut e), "中天");
+        // 還在累積，標點才結束這一串。
+        assert!(e.take_journal().is_empty());
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(journal_kinds(&mut e), ["r 中天"]);
+    }
+
+    #[test]
+    fn association_learns_follow_records() {
+        let (mut e, _t) = learner();
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e)[..2], ["灣", "北"]);
+        e.process_key(&KeyInput::shifted('@'));
+        assert_eq!(e.preedit(), "台北");
+        assert_eq!(journal_kinds(&mut e), ["f 台 北"]);
+        clear(&mut e);
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e)[..2], ["北", "灣"]);
+    }
+
+    #[test]
+    fn nothing_is_learned_when_off_or_private() {
+        for private in [false, true] {
+            let (mut e, _t) = learner();
+            if private {
+                e.set_private(true);
+            } else {
+                e.set_options(Options { learning: false, ..Options::default() });
+            }
+            type_str(&mut e, "su2");
+            key(&mut e, Key::Enter);
+            take(&mut e);
+            close_assoc(&mut e);
+            type_zhong_tian(&mut e, &_t, 100);
+            type_zhong_tian(&mut e, &_t, 100);
+            assert!(e.take_journal().is_empty());
+            type_str(&mut e, "su");
+            assert_eq!(texts(&e)[0], "已");
+            clear(&mut e);
+            type_str(&mut e, "llmk");
+            assert!(texts(&e).is_empty());
+        }
+    }
+
+    #[test]
+    fn snapshot_supplies_learned_data() {
+        use crate::fcd::{write_ext, SourceEntry, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, USAGE_ID};
+        let (mut e, t) = learner();
+        let se = |c: &str, w: &str, f| SourceEntry { code: c.into(), text: w.into(), freq: f };
+        let snap = write_ext(
+            &[(TableId::Words3R1, vec![se("llmk", "中天", 1000)]), (TableId::LastChoice3, vec![se("su", "巳", 0)])],
+            &[
+                (LEXICON_ID, vec![("中天".into(), 1000)]),
+                (USAGE_ID, vec![("巳".into(), 1000)]),
+                (FOLLOW_ID, vec![(format!("台{FOLLOW_SEP}中"), 5000)]),
+            ],
+            (t.get() / 1000) as u32,
+        )
+        .unwrap();
+        e.set_user_dict(Some(Arc::new(Dict::from_bytes(&snap).unwrap())));
+        type_str(&mut e, "llmk");
+        assert_eq!(texts(&e), ["中天"]);
+        clear(&mut e);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e)[0], "巳");
+        clear(&mut e);
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e)[0], "中");
+        clear(&mut e);
+        e.set_user_dict(None);
+        type_str(&mut e, "llmk");
+        assert!(texts(&e).is_empty());
     }
 }

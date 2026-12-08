@@ -3,7 +3,30 @@
 Windows 11 上的 TSF 倉頡輸入法：以倉頡碼取字，再像新注音一樣在組字區選詞、改字、聯想，並從使用者的選擇學習。
 授權 GPL-3.0-or-later。設計見 [技術設計](docs/方倉輸入法-技術設計-v0.1.md) 與 [選詞系統設計](docs/design/選詞系統設計-v0.1.md)。
 
-## 目前進度：M2 選詞與聯想
+## 目前進度：M3 自動學習
+
+- **選字偏好**：從候選視窗手動選的字（數字鍵、移動反白後按空白、滑鼠、改字清單）會加分，
+  下次同一個碼排到前面；同一個碼上次選的字直接排第一。直接按空白取首選不算。分數半衰期 30 天。
+- **自動造詞**：連續一個一個打出的 2～4 個中文字（中間沒有標點、退格，也沒停超過 3 秒），
+  14 天內出現第二次就成為使用者詞，之後可以用構詞碼一次打出，例如連打兩次「中」「天」，`llmk` 就有「中天」。
+- **使用者聯想**：選聯想詞或接著打的字會記下來，下次聯想時排在前面。
+- **只學中文、不學密碼**：英文、符號不學；應用程式標示為密碼或 PIN 的欄位完全不記錄。
+- **方倉助手**（`FangCang.exe`）：放在通知區域，每 3 分鐘合併各程式的學習記錄。
+  視窗裡可以改選項、加入／修改／刪除使用者詞、匯入匯出詞表、暫停學習、清除全部學習資料。
+
+學習資料都在 `%LOCALAPPDATA%\FangCang`（不上傳）：
+
+| 檔案 | 內容 |
+|---|---|
+| `journal\<程序代號>.log` | 各程式的輸入法寫下的學習記錄（UTF-8，一行一筆），方倉助手合併後刪除 |
+| `user.db` | 使用者詞、選字分數、接續紀錄（SQLite） |
+| `user.snap` | 方倉助手從 `user.db` 產生的唯讀快照，輸入法取得焦點時發現有新版就重新載入 |
+
+方倉助手會把這個資料夾授權給 ALL APPLICATION PACKAGES，商店程式（AppContainer）裡的輸入法才寫得進去。
+方倉助手沒在執行時，學習記錄會先留著，下次執行時再合併；已學到的東西要等合併後，其他程式才看得到
+（同一個程式裡馬上生效）。
+
+M2 已完成的部分：
 
 - **組字區**：選好的字先留在組字區（實線底線），可以用方向鍵回去改字，Enter 才送出；
   正在打的碼是虛線，正在改的字是粗線。超過 20 字時，最前面的字自動送出。
@@ -23,7 +46,7 @@ M1 已完成的部分：
   也支援 UILess 模式（全螢幕遊戲等自行繪製候選的程式）。
 - 萬用字元：`?` 代表一碼、`*` 代表零到多碼（例如 `h?i`、`hq*`）。
 - 中英切換、全半形、中文標點、符號表；工作列顯示「中／英」圖示，點一下切換。
-- 從使用者選字學習屬於 M3；倉頡五代、詞幹表、簡易／速成與設定畫面也還沒做。
+- 倉頡五代、詞幹表、簡易／速成、手動加詞快速鍵還沒做。
 
 ### 按鍵
 
@@ -54,14 +77,30 @@ Ctrl／Alt 組合鍵一律放行。也可以用滑鼠點候選字。
 
 ### 選項
 
-還沒有設定畫面，暫時在登錄檔 `HKCU\Software\FangCang` 下建 DWORD 值，程式重新切到方倉後生效：
+在方倉助手的視窗裡設定，存在登錄檔 `HKCU\Software\FangCang` 的 DWORD 值，切到別的程式再切回來就生效：
 
 | 值 | 意義 | 預設 |
 |---|---|---|
 | `Preedit` | 1 = 組字區；0 = 選字就直接送出（M1 的行為） | 1 |
 | `Association` | 1 = 顯示聯想詞；0 = 不顯示 | 1 |
 | `WordRule` | 構詞規則：1 = 首尾四碼；2 = RIME 五碼構詞 | 1 |
-| `CharFirst` | 1 = 單字全碼排在詞前面；0 = 依頻率混排 | 1 |
+| `CharFirst` | 1 = 單字全碼排在詞前面（學過的詞例外）；0 = 依頻率混排 | 1 |
+| `Learning` | 1 = 從選字學習；0 = 暫停學習（已學的仍然有效） | 1 |
+
+「登入 Windows 時啟動方倉助手」會在 `HKCU\...\CurrentVersion\Run` 加上 `FangCang.exe --background`。
+
+### 方倉助手
+
+```
+FangCang.exe                 開啟視窗（已在執行時叫出原本的視窗）
+FangCang.exe --background    只放在通知區域
+FangCang.exe --merge         合併一次學習記錄、產生快照後結束
+  --user-dir <資料夾>        使用者資料夾（預設 %LOCALAPPDATA%\FangCang）
+  --system <system.fcd>      系統詞庫（預設為程式旁的 data\system.fcd）
+```
+
+關掉視窗只會收到通知區域；要結束請在通知區域圖示按右鍵選「結束」。
+匯出的詞表是 UTF-8 文字檔，一行「詞<Tab>權重」；匯入接受同樣格式（沒有權重時用 1000）。
 
 ## 專案結構
 
@@ -70,7 +109,8 @@ core/           Rust 引擎 fangcang-core（詞庫格式、構詞碼、組字區
 tools/dictc/    詞庫編譯工具：碼表與詞表文字檔 → system.fcd；也能查碼、模擬打字（dictc type）
 data/           碼表、詞表文字檔與資料授權（LICENSES.md）
 tip/            C++ TSF 文字服務 DLL（FangCang.Tip.vcxproj）與整合測試（FangCang.Tests.vcxproj）
-installer/      開發用安裝、移除、學習記錄原型驗證腳本
+helper/         方倉助手 FangCang.exe（Rust + Win32）：合併學習記錄、設定與使用者詞畫面
+installer/      開發用安裝、移除腳本
 build.ps1       一鍵建置與測試
 ```
 
@@ -86,8 +126,11 @@ build.ps1       一鍵建置與測試
 ./build.ps1
 ```
 
-會依序執行 Rust 單元測試、編出 `build\data\system.fcd`、建置 x64 與 x86 的 `FangCang.dll`，並執行整合測試。
-整合測試在本機 TSF 上直接驅動 DLL（不需註冊、不需系統管理員），檢查組字、候選清單、標點、模式切換、UI Automation 與 UILess 流程。
+會依序執行 Rust 單元測試、編出 `build\data\system.fcd` 與方倉助手、建置 x64 與 x86 的 `FangCang.dll`，並執行整合測試。
+整合測試在本機 TSF 上直接驅動 DLL（不需註冊、不需系統管理員），檢查組字、候選清單、標點、模式切換、UI Automation 與 UILess 流程，
+以及「選字 → 學習記錄 → 方倉助手合併 → 新的引擎載入快照」整條學習流程。
+測試用暫存資料夾與 `HKCU\Software\FangCang\TipTest-<程序代號>`（結束時刪除），不動到使用者自己的設定與學習資料。
+方倉助手只建 x64 版（Win11 沒有 32 位元版，ARM64 可以執行 x64 程式）。
 
 DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件。
 
@@ -97,8 +140,10 @@ DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件
 ./installer/dev-install.ps1 -AddToLanguageList
 ```
 
-把 DLL 複製到 Program Files、註冊，並加入目前使用者的「中文（台灣）」輸入法清單；按 Win+Space 切到「方倉輸入法」。
-移除：`./installer/dev-uninstall.ps1`。
+把 DLL 與方倉助手複製到 Program Files、註冊，並加入目前使用者的「中文（台灣）」輸入法清單；按 Win+Space 切到「方倉輸入法」。
+接著執行一次 `C:\Program Files\FangCang\FangCang.exe`（不需系統管理員）：它會建立使用者資料夾並設定權限，
+勾選「登入 Windows 時啟動方倉助手」後以後就會自動執行。
+移除：`./installer/dev-uninstall.ps1`（使用者資料 `%LOCALAPPDATA%\FangCang` 會保留）。
 
 ### 驗收清單
 
@@ -110,6 +155,10 @@ DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件
 - 送出「台」後出現聯想詞，按 Shift+數字選「灣」。
 - 組字區有字時按 ← 再按 ↓，可以換掉游標後那個字。
 - 單按 Shift 後工作列圖示變成「英」，可直接打英文。
+- 打 `su` 按 2 選「己」並送出；再打 `su`，首選變成「己」。
+- 一個一個打「中」「天」送出，隔一下再打一次；之後打 `llmk` 會出現「中天」，方倉助手按「立即合併」後清單裡也看得到。
+- 在方倉助手加入「方倉」，切到別的程式再打 `ysor`，候選有「方倉」。
+- 在密碼欄位選字，之後別的地方沒有學到。
 
 程式：
 
@@ -119,13 +168,7 @@ DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件
 - [ ] Windows Terminal
 - [ ] 一個 WinUI／商店程式（例如「計算機」或「設定」的搜尋框）
 
-商店程式內寫入學習記錄的原型驗證（不需系統管理員）：
+在商店程式選字後，`%LOCALAPPDATA%\FangCang\journal` 應該出現該程式的 `.log`（方倉助手合併前），
+並且之後在其他程式也學得到。
 
-```powershell
-./installer/dev-probe-userdata.ps1 -Setup    # 建立 %LOCALAPPDATA%\FangCang\journal 並設定 ACL
-# 在上面各程式切到方倉打幾個字
-./installer/dev-probe-userdata.ps1 -Report   # 看哪些程式寫入成功
-./installer/dev-probe-userdata.ps1 -Remove
-```
-
-除錯訊息以 `OutputDebugString` 輸出（前綴 `[FangCang]`），可用 Sysinternals DebugView 檢視；不記錄任何打字內容。
+除錯訊息以 `OutputDebugString` 輸出（前綴 `[FangCang]`），可用 Sysinternals DebugView 檢視；除錯訊息不含打字內容。
