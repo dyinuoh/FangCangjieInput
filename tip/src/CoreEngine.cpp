@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "CoreEngine.h"
 
+#include <dwrite_2.h>
+#include <wrl/client.h>
+
+#include <new>
+
 #include "Globals.h"
 #include "Log.h"
 #include "UserStore.h"
@@ -109,6 +114,120 @@ std::wstring ReadUtf16(Fn fn) {
     return s;
 }
 
+// ---- 字型檢查：符號表不列系統字型畫不出來的符號 ----
+
+// MapCharacters 需要的文字來源：只有一段文字、沒有地區與數字替換。
+class SingleRunSource final : public IDWriteTextAnalysisSource {
+public:
+    SingleRunSource(const wchar_t* text, UINT32 len) : text_(text), len_(len) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteTextAnalysisSource)) {
+            *ppv = static_cast<IDWriteTextAnalysisSource*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    // 只在堆疊上使用，不靠參考計數釋放。
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetTextAtPosition(UINT32 pos, const WCHAR** text, UINT32* len) override {
+        *text = pos < len_ ? text_ + pos : nullptr;
+        *len = pos < len_ ? len_ - pos : 0;
+        return S_OK;
+    }
+    STDMETHODIMP GetTextBeforePosition(UINT32 pos, const WCHAR** text, UINT32* len) override {
+        *text = pos > 0 && pos <= len_ ? text_ : nullptr;
+        *len = pos > 0 && pos <= len_ ? pos : 0;
+        return S_OK;
+    }
+    DWRITE_READING_DIRECTION STDMETHODCALLTYPE GetParagraphReadingDirection() override {
+        return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    }
+    STDMETHODIMP GetLocaleName(UINT32 pos, UINT32* len, const WCHAR** locale) override {
+        *len = pos < len_ ? len_ - pos : 0;
+        *locale = L"zh-TW";
+        return S_OK;
+    }
+    STDMETHODIMP GetNumberSubstitution(UINT32 pos, UINT32* len, IDWriteNumberSubstitution** sub) override {
+        *len = pos < len_ ? len_ - pos : 0;
+        *sub = nullptr;
+        return S_OK;
+    }
+
+private:
+    const wchar_t* text_;
+    UINT32 len_;
+};
+
+// 不佔字形的控制字元（ZWJ、異體字選擇符、標籤字元等）：字型沒有也不影響顯示。
+bool IsIgnorable(UINT32 cp) {
+    return cp == 0x200D || cp == 0x200C || cp == 0x20E3 || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+           (cp >= 0xE0020 && cp <= 0xE007F) || (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+struct FontFallback {
+    Microsoft::WRL::ComPtr<IDWriteFontFallback> fallback;
+    Microsoft::WRL::ComPtr<IDWriteFontCollection> fonts;
+};
+
+INIT_ONCE g_fallbackOnce = INIT_ONCE_STATIC_INIT;
+FontFallback* g_fallback = nullptr;
+
+BOOL CALLBACK InitFallback(PINIT_ONCE, PVOID, PVOID*) {
+    Microsoft::WRL::ComPtr<IDWriteFactory2> factory;
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory2),
+                                   reinterpret_cast<IUnknown**>(factory.GetAddressOf()))))
+        return TRUE;
+    auto* f = new (std::nothrow) FontFallback;
+    if (!f) return TRUE;
+    if (FAILED(factory->GetSystemFontFallback(&f->fallback)) ||
+        FAILED(factory->GetSystemFontCollection(&f->fonts, FALSE))) {
+        delete f;
+        return TRUE;
+    }
+    g_fallback = f;
+    return TRUE;
+}
+
+// 候選視窗的字型（含系統後援字型）畫得出這段文字的每個字元時回傳 1。
+int32_t RenderCheck(void*, const uint16_t* text, size_t len) noexcept {
+    InitOnceExecuteOnce(&g_fallbackOnce, InitFallback, nullptr, nullptr);
+    if (!g_fallback || len == 0) return 1;  // 無法判斷時全部列出
+    try {
+        const auto* s = reinterpret_cast<const wchar_t*>(text);
+        const UINT32 n = static_cast<UINT32>(len);
+        SingleRunSource source(s, n);
+        UINT32 pos = 0;
+        while (pos < n) {
+            UINT32 mapped = 0;
+            float scale = 1.0f;
+            Microsoft::WRL::ComPtr<IDWriteFont> font;
+            if (FAILED(g_fallback->fallback->MapCharacters(&source, pos, n - pos, g_fallback->fonts.Get(),
+                                                           kCandidateFontFamily, DWRITE_FONT_WEIGHT_NORMAL,
+                                                           DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                           &mapped, &font, &scale)))
+                return 1;
+            if (mapped == 0) return 0;
+            for (UINT32 i = pos; i < pos + mapped; ++i) {
+                UINT32 cp = s[i];
+                if (IS_HIGH_SURROGATE(s[i]) && i + 1 < pos + mapped && IS_LOW_SURROGATE(s[i + 1])) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (s[i + 1] - 0xDC00);
+                    ++i;
+                }
+                if (IsIgnorable(cp)) continue;
+                BOOL has = FALSE;
+                if (!font || FAILED(font->HasCharacter(cp, &has)) || !has) return 0;
+            }
+            pos += mapped;
+        }
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
 }  // namespace
 
 std::unique_ptr<CoreEngine> CoreEngine::Create() noexcept {
@@ -121,6 +240,7 @@ std::unique_ptr<CoreEngine> CoreEngine::Create() noexcept {
         fc_engine_free(e);
         return nullptr;
     }
+    fc_engine_set_render_check(e, RenderCheck, nullptr);
     p->SyncUserData();
     return p;
 }
@@ -210,6 +330,19 @@ CandidateSnapshot CoreEngine::Candidates() const {
     snap.pageSize = info.page_size ? info.page_size : 9;
     snap.highlightComment = ReadUtf16(
         [&](uint16_t* b, size_t c) { return fc_engine_candidate_comment(engine_, info.highlight, b, c); });
+    const int32_t tab = fc_engine_symbol_tab(engine_);
+    if (tab >= 0) {
+        const std::wstring header =
+            ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_symbol_header(engine_, b, c); });
+        size_t start = 0;
+        while (true) {
+            const size_t tabPos = header.find(L'\t', start);
+            snap.symbolTabs.push_back(header.substr(start, tabPos - start));
+            if (tabPos == std::wstring::npos) break;
+            start = tabPos + 1;
+        }
+        snap.symbolTab = static_cast<UINT>(tab) < snap.symbolTabs.size() ? static_cast<UINT>(tab) : 0;
+    }
     return snap;
 }
 
@@ -298,6 +431,7 @@ bool TranslateVirtualKey(WPARAM vk, FcKey* out) noexcept {
     } else {
         switch (vk) {
         case VK_SPACE: k.kind = FC_KEY_SPACE; break;
+        case VK_TAB: k.kind = FC_KEY_TAB; break;
         case VK_BACK: k.kind = FC_KEY_BACKSPACE; break;
         case VK_ESCAPE: k.kind = FC_KEY_ESCAPE; break;
         case VK_RETURN: k.kind = FC_KEY_ENTER; break;

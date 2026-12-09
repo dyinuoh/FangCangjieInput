@@ -1009,6 +1009,22 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     press('1');
     expect += c.size() > 9 ? c[9] : L"?";
     Check(store->text == expect && !composing(), "符號表翻頁後以數字選字");
+    Check(press(VK_TAB) == FALSE, "沒在組字時放行 Tab");
+    press(VK_OEM_3);
+    c = candidates();
+    Check(press(VK_TAB) == TRUE, "符號表裡 Tab 換分頁");
+    auto c2 = candidates();
+    Check(!c2.empty() && c2 != c, "換分頁後候選不同");
+    // 英文搜尋：' 開頭。
+    press(VK_OEM_7);
+    for (WPARAM vk : {'H', 'E', 'A', 'R', 'T'}) press(vk);
+    c = candidates();
+    std::printf("       符號表 'heart：%zu 個，首選 %s\n", c.size(), c.empty() ? "" : Utf8(c[0]).c_str());
+    Check(std::find(c.begin(), c.end(), L"♥") != c.end(), "英文搜尋 heart 找得到 ♥");
+    Check(store->text == expect + L"符'heart", "英文搜尋的組字區顯示「符'heart」");
+    press(VK_ESCAPE);  // 清掉搜尋
+    press(VK_ESCAPE);  // 關閉符號表
+    Check(store->text == expect && !composing(), "Esc 兩次關閉符號表");
 
     // ---- 中英切換（單按 Shift）----
     press('H'); press('Q'); press('I'); press(VK_SPACE);

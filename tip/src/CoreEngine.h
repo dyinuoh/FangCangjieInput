@@ -12,6 +12,9 @@
 
 namespace fc {
 
+// 候選視窗的字型；符號表的字型檢查也以它為起點找後援字型。
+inline constexpr wchar_t kCandidateFontFamily[] = L"Microsoft JhengHei UI";
+
 // 某一刻的候選清單內容，交給候選視窗與 UILess 介面。
 struct CandidateSnapshot {
     std::vector<std::wstring> items;  // 全部候選（不只目前這頁）
@@ -21,6 +24,11 @@ struct CandidateSnapshot {
     UINT pageSize = 9;
     std::wstring highlightComment;    // 反白字的倉頡字根
     std::wstring notice;              // 提示訊息（例如手動加詞的結果）；有值時只顯示這一行
+    // 符號表：分頁名稱（只有一個時是標題，例如「搜尋」）與目前分頁；不是符號表時為空。
+    std::vector<std::wstring> symbolTabs;
+    UINT symbolTab = 0;
+
+    bool isSymbols() const { return !symbolTabs.empty(); }
 
     bool empty() const { return items.empty(); }
     UINT pageCount() const {

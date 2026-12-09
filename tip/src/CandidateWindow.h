@@ -88,6 +88,14 @@ private:
     bool hasFooter_ = false;
     std::wstring pageText_;
     D2D1_POINT_2F noticePos_{};
+    // 符號表的分頁列：前一個分頁、目前分頁（或標題）、下一個分頁。
+    struct HeaderPart {
+        std::wstring text;
+        D2D1_POINT_2F pos;
+        bool current;
+    };
+    std::vector<HeaderPart> header_;
+    D2D1_RECT_F headerLine_{};
     CandidateSnapshot saved_;  // 顯示提示前的候選，提示收掉後恢復
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;

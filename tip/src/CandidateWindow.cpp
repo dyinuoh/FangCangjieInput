@@ -257,9 +257,9 @@ bool CandidateWindow::EnsureDeviceResources() {
             return dwrite_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
                                              DWRITE_FONT_STRETCH_NORMAL, size * scale_ * textScale_, L"zh-TW", out);
         };
-        if (FAILED(make(L"Microsoft JhengHei UI", kTextSize, &textFormat_)) ||
+        if (FAILED(make(kCandidateFontFamily, kTextSize, &textFormat_)) ||
             FAILED(make(L"Segoe UI", kLabelSize, &labelFormat_)) ||
-            FAILED(make(L"Microsoft JhengHei UI", kFooterSize, &footerFormat_)))
+            FAILED(make(kCandidateFontFamily, kFooterSize, &footerFormat_)))
             return false;
         for (auto* f : {textFormat_.Get(), labelFormat_.Get(), footerFormat_.Get()})
             f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -289,6 +289,7 @@ void CandidateWindow::ReleaseDeviceResources() {
 
 void CandidateWindow::Layout() {
     items_.clear();
+    header_.clear();
     hasFooter_ = false;
     if (!EnsureDeviceResources()) return;
 
@@ -321,8 +322,36 @@ void CandidateWindow::Layout() {
         return;
     }
 
+    // 符號表：候選上方一列分頁名稱（‹ 前一個　目前　下一個 ›），或一個標題。
+    float headerW = 0;
+    float y = kPadding * s;
+    if (snap_.isSymbols()) {
+        const auto& tabs = snap_.symbolTabs;
+        const UINT cur = snap_.symbolTab;
+        std::vector<std::pair<std::wstring, bool>> parts;
+        if (tabs.size() == 1) {
+            parts.push_back({tabs[0], true});
+        } else {
+            const size_t n = tabs.size();
+            parts.push_back({L"‹ " + tabs[(cur + n - 1) % n], false});
+            parts.push_back({tabs[cur], true});
+            parts.push_back({tabs[(cur + 1) % n] + L" ›", false});
+        }
+        float hx = (kPadding + kItemPadH) * s, hh = 0;
+        for (auto& [text, current] : parts) {
+            float w = 0, h = 0;
+            measure(footerFormat_.Get(), text, &w, &h);
+            header_.push_back({text, D2D1::Point2F(hx, y), current});
+            hx += w + 16 * s;
+            hh = std::max(hh, h);
+        }
+        headerW = hx - 16 * s + kItemPadH * s + kPadding * s;
+        const float lineY = y + hh + kFooterGap * s;
+        headerLine_ = D2D1::RectF(kPadding * s, lineY, 0, lineY);
+        y = lineY + kFooterGap * s;
+    }
+
     float x = kPadding * s;
-    const float y = kPadding * s;
     for (UINT i = 0; i < snap_.pageLen; ++i) {
         const UINT index = snap_.pageStart + i;
         if (index >= snap_.items.size()) break;
@@ -338,8 +367,9 @@ void CandidateWindow::Layout() {
         items_.push_back(it);
         x = it.box.right + kItemGap * s;
     }
-    float width = std::max(x - kItemGap * s + kPadding * s, kMinWidth * s);
+    float width = std::max({x - kItemGap * s + kPadding * s, kMinWidth * s, headerW});
     float height = y + itemH;
+    headerLine_.right = width - kPadding * s;
 
     const UINT pages = snap_.pageCount();
     pageText_ = pages > 1 ? std::to_wstring(snap_.pageStart / snap_.pageSize + 1) + L"/" + std::to_wstring(pages)
@@ -374,10 +404,17 @@ void CandidateWindow::Paint() {
         brush_->SetColor(c);
         target_->DrawText(str.c_str(), static_cast<UINT32>(str.size()), fmt,
                           D2D1::RectF(at.x, at.y, at.x + 10000.0f, at.y + 10000.0f), brush_.Get(),
-                          D2D1_DRAW_TEXT_OPTIONS_NONE);
+                          D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     };
 
     if (!snap_.notice.empty()) drawText(snap_.notice, footerFormat_.Get(), noticePos_, theme_.text);
+    if (!header_.empty()) {
+        for (const HeaderPart& h : header_)
+            drawText(h.text, footerFormat_.Get(), h.pos, h.current ? theme_.text : theme_.secondaryText);
+        brush_->SetColor(theme_.border);
+        target_->DrawLine(D2D1::Point2F(headerLine_.left, headerLine_.top),
+                          D2D1::Point2F(headerLine_.right, headerLine_.top), brush_.Get(), std::max(1.0f, s));
+    }
     for (size_t i = 0; i < items_.size(); ++i) {
         const Item& it = items_[i];
         const bool hl = it.index == snap_.highlight;
@@ -510,7 +547,13 @@ std::wstring CandidateWindow::AccessibleName() const {
     std::wstring name = snap_.items[snap_.highlight];
     name += L"，第 " + std::to_wstring(snap_.highlight + 1) + L" 個，共 " +
             std::to_wstring(snap_.items.size()) + L" 個";
-    if (!snap_.highlightComment.empty()) name += L"，字根 " + snap_.highlightComment;
+    if (snap_.isSymbols()) {
+        // 符號表：符號名稱，以及目前的分頁（或標題）。
+        if (!snap_.highlightComment.empty()) name += L"，" + snap_.highlightComment;
+        name += L"，" + snap_.symbolTabs[snap_.symbolTab];
+    } else if (!snap_.highlightComment.empty()) {
+        name += L"，字根 " + snap_.highlightComment;
+    }
     return name;
 }
 
