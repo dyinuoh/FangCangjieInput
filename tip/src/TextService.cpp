@@ -167,6 +167,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
     // 詞庫載入失敗時仍然啟用，但不攔任何鍵，避免使用者無法打字。
     engine_ = CoreEngine::Create();
+    speech_.Reload();
+    ResetSpeechTracking();
     if (!engine_) Log(L"引擎未載入，輸入法將放行所有按鍵");
 
     candidateUi_ = new (std::nothrow) CandidateListUI(this, threadMgr_.Get());
@@ -245,6 +247,8 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
         // 方倉助手可能改了選項或產生了新的使用者詞庫快照。
         engine_->SyncUserData();
     }
+    speech_.Reload();
+    ResetSpeechTracking();
     shiftAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
@@ -280,6 +284,11 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL
         *pfEaten = TRUE;
         return S_OK;
     }
+    // 切換發音的快捷鍵：中英文模式都有效。
+    if (engine_ && speech_.IsHotkey(wParam)) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
     if (wParam == VK_SHIFT) {
         shiftAlone_ = !CtrlOrAltDown();
         return S_OK;
@@ -307,6 +316,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     if (engine_ && pic && KeyboardOpen() && IsAddWordKey(wParam)) {
         *pfEaten = TRUE;
         AddWord(pic);
+        return S_OK;
+    }
+    if (engine_ && speech_.IsHotkey(wParam)) {
+        *pfEaten = TRUE;
+        speech_.Toggle();
         return S_OK;
     }
     if (wParam == VK_SHIFT) {
@@ -421,7 +435,10 @@ STDMETHODIMP TextService::OnChange(REFGUID rguid) {
         if (GetCompartmentDword(rguid, &conv) == S_OK) {
             const uint32_t mode = ConversionToMode(conv);
             if (mode != engine_->Mode()) {
+                const bool chineseChanged = ((mode ^ engine_->Mode()) & FC_MODE_CHINESE) != 0;
                 engine_->SetMode(mode);
+                if (chineseChanged)
+                    speech_.Say(SpeechKind::Mode, (mode & FC_MODE_CHINESE) ? L"中文" : L"英文", false);
                 if (compositionContext_) UpdateDocument(compositionContext_.Get());
                 if (langBar_) langBar_->Refresh();
             }
@@ -464,6 +481,7 @@ void TextService::ToggleChinese(ITfContext* ctx) {
     ITfContext* target = ctx ? ctx : compositionContext_.Get();
     if (target) UpdateDocument(target);
     SyncModeToSystem();
+    speech_.Say(SpeechKind::Mode, (engine_->Mode() & FC_MODE_CHINESE) ? L"中文" : L"英文", false);
 }
 
 void TextService::SyncModeToSystem() {
@@ -542,10 +560,11 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
     const std::wstring commit = engine_->TakeCommit();
     const PreeditState preedit = engine_->PreeditDetail();
     const CandidateSnapshot snap = engine_->Candidates();
+    const SpeechKind commitKind = TrackSpeech(commit, snap);
     ComPtr<ITfContext> context(ctx);
     return EditSession::Run(
         ctx, clientId_, Self(),
-        [this, context, commit, preedit, snap](TfEditCookie ec) {
+        [this, context, commit, preedit, snap, commitKind](TfEditCookie ec) {
             // 非同步 session 執行時，組字可能已在別的文件裡；那就不動它。
             if (composition_ && compositionContext_.Get() != context.Get()) return S_OK;
 
@@ -555,6 +574,8 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
                 hr = SetCompositionText(ec, commit, nullptr);
                 EndComposition(ec);
                 if (FAILED(hr)) return hr;
+                // 這時已經知道是不是密碼欄（StartComposition 查過）。
+                speech_.Say(commitKind, commit, privateField_);
             }
             if (!preedit.text.empty()) {
                 if (!composition_) {
@@ -575,6 +596,48 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
             return S_OK;
         },
         allowAsync);
+}
+
+void TextService::ResetSpeechTracking() {
+    lastChosen_.clear();
+    lastCandCount_ = 0;
+    lastFirstCand_.clear();
+    lastHighlight_ = 0;
+}
+
+SpeechKind TextService::TrackSpeech(const std::wstring& commit, const CandidateSnapshot& snap) {
+    const SpeechOptions& o = speech_.options();
+    const std::wstring chosen = engine_ ? engine_->ChosenText() : std::wstring();
+    // 送出的文字：沒有組字區（選字即送出）而只開了「選字時唸」時，當成選字來唸。
+    SpeechKind commitKind = SpeechKind::Commit;
+    if (!commit.empty() && !o.onCommit && o.onSelect && lastChosen_.empty()) commitKind = SpeechKind::Select;
+
+    if (o.enabled) {
+        // 組字區中新選的字：比較前後兩次已選字，唸中間變了的那段（改字、自動挑字修正都算）。
+        if (commit.empty() && chosen != lastChosen_ && !chosen.empty()) {
+            size_t p = 0;
+            while (p < chosen.size() && p < lastChosen_.size() && chosen[p] == lastChosen_[p]) ++p;
+            size_t q = 0;
+            while (q < chosen.size() - p && q < lastChosen_.size() - p &&
+                   chosen[chosen.size() - 1 - q] == lastChosen_[lastChosen_.size() - 1 - q])
+                ++q;
+            // 不要從代理對中間切開。
+            if (p > 0 && IS_HIGH_SURROGATE(chosen[p - 1])) --p;
+            if (q > 0 && IS_LOW_SURROGATE(chosen[chosen.size() - q])) --q;
+            const std::wstring changed = chosen.substr(p, chosen.size() - p - q);
+            if (!changed.empty()) speech_.Say(SpeechKind::Select, changed, privateField_);
+        }
+        // 候選游標移動：同一份清單，反白換了位置。
+        if (!snap.empty() && snap.items.size() == lastCandCount_ && snap.items.front() == lastFirstCand_ &&
+            snap.highlight != lastHighlight_ && snap.highlight < snap.items.size())
+            speech_.Say(SpeechKind::Browse, snap.items[snap.highlight], privateField_);
+    }
+
+    lastChosen_ = chosen;
+    lastCandCount_ = snap.items.size();
+    lastFirstCand_ = snap.empty() ? std::wstring() : snap.items.front();
+    lastHighlight_ = snap.highlight;
+    return commitKind;
 }
 
 void TextService::CommitPending(bool allowAsync) {
@@ -731,7 +794,8 @@ HRESULT TextService::StartComposition(TfEditCookie ec, ITfContext* ctx) {
 
     composition_ = composition;
     compositionContext_ = ctx;
-    if (engine_) engine_->SetPrivate(IsPasswordField(ec, ctx, range.Get()));
+    privateField_ = IsPasswordField(ec, ctx, range.Get());
+    if (engine_) engine_->SetPrivate(privateField_);
 
     TF_SELECTION sel{};
     sel.range = range.Get();

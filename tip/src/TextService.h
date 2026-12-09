@@ -11,6 +11,7 @@
 
 #include "CandidateListUI.h"
 #include "CoreEngine.h"
+#include "Speech.h"
 
 namespace fc {
 
@@ -82,6 +83,10 @@ private:
     void AddWord(ITfContext* ctx);
     // 文字游標附近的螢幕位置（給候選視窗與提示用）。只能在 edit session 中呼叫。
     bool CaretRect(TfEditCookie ec, ITfContext* ctx, ITfRange* range, RECT* rc, HWND* wnd);
+    // 依這次的變化決定要不要唸：組字區中新選的字、候選游標移動。送出的文字在 edit session 裡唸。
+    // 回傳送出的文字要當成哪一種發音（沒有組字區、選字即送出時，算「選字」）。
+    SpeechKind TrackSpeech(const std::wstring& commit, const CandidateSnapshot& snap);
+    void ResetSpeechTracking();
     // 模式改變後更新語言列與 conversion compartment。
     void SyncModeToSystem();
     bool KeyboardOpen() const;
@@ -117,6 +122,16 @@ private:
     CandidateListUI* candidateUi_ = nullptr;
     LangBarButton* langBar_ = nullptr;
     bool langBarAdded_ = false;
+
+    // 打字時發音。
+    Speech speech_;
+    // 目前的組字區在密碼欄裡（不學習、不發音）。
+    bool privateField_ = false;
+    // 上一次的組字區已選字、候選清單（判斷「新選了字」「候選游標移動」用）。
+    std::wstring lastChosen_;
+    size_t lastCandCount_ = 0;
+    std::wstring lastFirstCand_;
+    UINT lastHighlight_ = 0;
 
     // 單按 Shift（按下到放開之間沒有別的鍵）切換中英。
     bool shiftAlone_ = false;

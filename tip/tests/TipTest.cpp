@@ -10,12 +10,17 @@
 #include <msctf.h>
 #include <textstor.h>
 #include <UIAutomation.h>
+#include <userenv.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -80,6 +85,80 @@ void SetupTestEnvironment() {
 }
 
 void CleanupTestEnvironment() { RegDeleteTreeW(HKEY_CURRENT_USER, g_optionsKey.c_str()); }
+
+DWORD GetTestOption(const wchar_t* name, DWORD fallback) {
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, g_optionsKey.c_str(), name, RRF_RT_REG_DWORD, nullptr, &v, &size) !=
+        ERROR_SUCCESS)
+        return fallback;
+    return v;
+}
+
+// 假的方倉助手發音管道：收下文字服務送來的每一則訊息（FANGCANG_SPEECH_PIPE 指到這裡）。
+class SpeechSink {
+public:
+    SpeechSink() {
+        name_ = L"\\\\.\\pipe\\FangCangTipTest-" + std::to_wstring(GetCurrentProcessId());
+        SetEnvironmentVariableW(L"FANGCANG_SPEECH_PIPE", name_.c_str());
+        next_ = Create();
+        thread_ = std::thread([this] { Serve(); });
+    }
+    ~SpeechSink() {
+        stop_ = true;
+        // 連一次讓 ConnectNamedPipe 返回。
+        HANDLE h = CreateFileW(name_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (thread_.joinable()) thread_.join();
+        SetEnvironmentVariableW(L"FANGCANG_SPEECH_PIPE", nullptr);
+    }
+    // 等到至少收到 atLeast 則（最多 1 秒），再多等一下確定沒有更多，取出全部。
+    std::vector<std::string> Take(size_t atLeast) {
+        for (int i = 0; i < 100 && Count() < atLeast; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::lock_guard<std::mutex> lock(m_);
+        std::vector<std::string> out;
+        out.swap(msgs_);
+        return out;
+    }
+
+private:
+    HANDLE Create() {
+        return CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                PIPE_UNLIMITED_INSTANCES, 0, 4096, 0, nullptr);
+    }
+    size_t Count() {
+        std::lock_guard<std::mutex> lock(m_);
+        return msgs_.size();
+    }
+    void Serve() {
+        while (next_ != INVALID_HANDLE_VALUE) {
+            HANDLE cur = next_;
+            ConnectNamedPipe(cur, nullptr);
+            next_ = stop_ ? INVALID_HANDLE_VALUE : Create();
+            char buf[4096];
+            DWORD n = 0;
+            if (!stop_ && ReadFile(cur, buf, sizeof(buf), &n, nullptr) && n > 0) {
+                std::lock_guard<std::mutex> lock(m_);
+                msgs_.emplace_back(buf, n);
+            }
+            DisconnectNamedPipe(cur);
+            CloseHandle(cur);
+        }
+    }
+
+    std::wstring name_;
+    HANDLE next_ = INVALID_HANDLE_VALUE;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+    std::mutex m_;
+    std::vector<std::string> msgs_;
+};
+
+std::string Joined(const std::vector<std::string>& v) {
+    std::string s;
+    for (const auto& m : v) s += "[" + m + "]";
+    return s;
+}
 
 // 讀出所有學習記錄檔（journal\*.log）。
 std::string ReadJournal() {
@@ -1006,6 +1085,100 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     Check(store->text == expect && !composing(), "停用時送出已選的字");
     Check(uiSink->begins == uiSink->ends, "每個 BeginUIElement 都有 EndUIElement");
 
+    // ---- 打字時發音：文字服務把要唸的字送到方倉助手的管道 ----
+    {
+        SpeechSink sink;
+        auto said = [&](const wchar_t* kind, const std::wstring& text) {
+            return "1\t" + Utf8(kind) + "\t" + Utf8(text);
+        };
+        auto ctrlAlt = [&](WPARAM vk) {
+            SetCtrlAlt(true);
+            int r = press(vk);
+            SetCtrlAlt(false);
+            return r;
+        };
+        // 預設關閉：什麼都不送。
+        Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "發音測試：啟用");
+        press('H'); press('Q'); press('I'); press(VK_SPACE); commit();
+        expect += L"我";
+        Check(sink.Take(0).empty(), "發音預設關閉，不送任何訊息");
+
+        SetTestOption(L"Speech", 1);
+        SetTestOption(L"SpeakOnSelect", 1);
+        SetTestOption(L"SpeakOnBrowse", 1);
+        tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        press('H'); press('Q'); press('I'); press(VK_SPACE);
+        std::vector<std::string> m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"select", L"我"), "選字時唸「我」");
+        press('S'); press('U'); press(VK_RIGHT);
+        m = sink.Take(1);
+        std::printf("       %s\n", Joined(m).c_str());
+        Check(m.size() == 1 && m[0] == said(L"browse", L"己"), "候選游標移到「己」時唸「己」");
+        press(VK_SPACE);
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"select", L"己"), "選「己」後唸「己」");
+        press(VK_RETURN);
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"commit", L"我己"), "送出時唸整段「我己」");
+        press(VK_ESCAPE);
+        expect += L"我己";
+        press('X'); press('Y'); press(VK_RETURN);
+        expect += L"xy";
+        Check(store->text == expect && sink.Take(0).empty(), "英文不唸");
+
+        // 中英切換。
+        tapShift();
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"mode", L"英文"), "切到英文時唸「英文」");
+        tapShift();
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"mode", L"中文"), "切回中文時唸「中文」");
+
+        // 快捷鍵 Ctrl+Alt+' 切換（寫回登錄），關閉後不唸。
+        Check(ctrlAlt(VK_OEM_7) == TRUE, "Ctrl+Alt+' 被吃掉");
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"toggle", L"發音關") && GetTestOption(L"Speech", 9) == 0,
+              "快捷鍵關閉發音、唸「發音關」並寫回登錄");
+        press('H'); press('Q'); press('I'); press(VK_SPACE); commit();
+        expect += L"我";
+        Check(sink.Take(0).empty(), "關閉後不唸");
+        Check(ctrlAlt(VK_OEM_7) == TRUE, "再按一次 Ctrl+Alt+'");
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"toggle", L"發音開") && GetTestOption(L"Speech", 9) == 1,
+              "快捷鍵打開發音、唸「發音開」");
+        Check(store->text == expect, "快捷鍵不影響文件");
+
+        // 只開「送出時」：選字不唸。組字區關閉時選字即送出，只開「選字時」也會唸。
+        SetTestOption(L"SpeakOnSelect", 0);
+        SetTestOption(L"SpeakOnBrowse", 0);
+        tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        press('H'); press('Q'); press('I'); press(VK_SPACE);
+        Check(sink.Take(0).empty(), "沒開「選字時」就不在選字時唸");
+        commit();
+        expect += L"我";
+        m = sink.Take(1);
+        Check(m.size() == 1 && m[0] == said(L"commit", L"我"), "送出時唸");
+
+        // 換快捷鍵、不使用快捷鍵。
+        SetTestOption(L"SpeechHotkey", 0);
+        tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        Check(ctrlAlt(VK_OEM_7) == FALSE && sink.Take(0).empty(), "快捷鍵設為不使用時放行 Ctrl+Alt+'");
+        SetTestOption(L"SpeechHotkey", 4);
+        tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        SetShift(true);
+        BYTE ks[256];
+        GetKeyboardState(ks);
+        ks[VK_CONTROL] = ks[VK_LCONTROL] = 0x80;
+        SetKeyboardState(ks);
+        const int f12 = press(VK_F12);
+        SetShift(false);
+        m = sink.Take(1);
+        Check(f12 == TRUE && m.size() == 1 && m[0] == said(L"toggle", L"發音關"), "Ctrl+Shift+F12 也可以設成快捷鍵");
+        SetTestOption(L"SpeechHotkey", 1);
+        SetTestOption(L"Speech", 0);
+        Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "發音測試結束");
+    }
+
     // ---- 自動學習：手動選字寫入學習記錄 → 方倉助手合併成快照 → 新的引擎載入 ----
     SetTestOption(L"Learning", 1);
     Check(SUCCEEDED(tip->ActivateEx(threadMgr.Get(), tid, 0)), "開啟學習後重新啟用");
@@ -1087,12 +1260,199 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
 }
 
 
+// ---- 商店程式（AppContainer）：在 AppContainer 裡打字，檢查發音訊息送得到方倉助手、選項讀得到 ----
+
+// 子行程（在 AppContainer 裡）：啟用文字服務，打「我」送出。結束代碼：
+// 0 成功；1 送出的字不對；2 讀不到 HKCU 的選項；8 TSF 或文字服務無法啟用。
+int AppContainerChild(DllGetClassObjectFn getClassObject) {
+    int result = 0;
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, g_optionsKey.c_str(), L"Speech", RRF_RT_REG_DWORD, nullptr, &v, &size) !=
+            ERROR_SUCCESS ||
+        v != 1)
+        result |= 2;
+    ComPtr<ITfThreadMgr> threadMgr;
+    TfClientId appClientId = TF_CLIENTID_NULL;
+    if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&threadMgr))) ||
+        FAILED(threadMgr->Activate(&appClientId)))
+        return result | 8;
+    TextStore* store = new TextStore();
+    ComPtr<ITfDocumentMgr> docMgr;
+    ComPtr<ITfContext> context;
+    TfEditCookie ec = 0;
+    HRESULT hr = threadMgr->CreateDocumentMgr(&docMgr);
+    if (SUCCEEDED(hr)) hr = docMgr->CreateContext(appClientId, 0, static_cast<ITextStoreACP*>(store), &context, &ec);
+    if (SUCCEEDED(hr)) hr = docMgr->Push(context.Get());
+    if (SUCCEEDED(hr)) hr = threadMgr->SetFocus(docMgr.Get());
+    ComPtr<IClassFactory> factory;
+    ComPtr<ITfTextInputProcessorEx> tip;
+    ComPtr<ITfClientId> clientIdMgr;
+    TfClientId tid = TF_CLIENTID_NULL;
+    if (SUCCEEDED(hr)) hr = getClassObject(CLSID_FangCang, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) hr = factory->CreateInstance(nullptr, IID_PPV_ARGS(&tip));
+    if (SUCCEEDED(hr) && SUCCEEDED(threadMgr.As(&clientIdMgr))) clientIdMgr->GetClientId(CLSID_FangCang, &tid);
+    if (SUCCEEDED(hr)) hr = tip->ActivateEx(threadMgr.Get(), tid, 0);
+    if (FAILED(hr)) {
+        store->Release();
+        return result | 8;
+    }
+    ComPtr<ITfKeyEventSink> keys;
+    tip.As(&keys);
+    for (WPARAM vk : {WPARAM('H'), WPARAM('Q'), WPARAM('I'), WPARAM(VK_SPACE), WPARAM(VK_RETURN)}) {
+        BOOL eaten = FALSE;
+        keys->OnTestKeyDown(context.Get(), vk, 0, &eaten);
+        keys->OnKeyDown(context.Get(), vk, 0, &eaten);
+    }
+    if (store->text != L"我") result |= 1;
+    tip->Deactivate();
+    keys.Reset();
+    tip.Reset();
+    factory.Reset();
+    docMgr->Pop(TF_POPF_ALL);
+    context.Reset();
+    docMgr.Reset();
+    threadMgr->Deactivate();
+    store->Release();
+    return result;
+}
+
+bool RunHidden(std::wstring cmd, DWORD wait, DWORD* code) {
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return false;
+    WaitForSingleObject(pi.hProcess, wait);
+    if (code) GetExitCodeProcess(pi.hProcess, code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+// 父行程：複製測試程式到暫存資料夾（授權 AppContainer 讀取），啟動測試用的方倉助手
+// （發音寫進記錄檔、不出聲），再以 AppContainer 執行子行程。
+void TestAppContainerSpeech() {
+    wchar_t helper[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"FANGCANG_HELPER", helper, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        std::printf("       （沒有設定 FANGCANG_HELPER，略過商店程式的發音測試）\n");
+        return;
+    }
+    if (FindWindowW(L"FangCangHelperWnd", nullptr)) {
+        std::printf("       （方倉助手正在執行，略過商店程式的發音測試）\n");
+        return;
+    }
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dir = std::wstring(tmp) + L"FangCangAppContainerTest";
+    const std::wstring log = std::wstring(tmp) + L"FangCangAppContainerTest-speech.log";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    CreateDirectoryW((dir + L"\\data").c_str(), nullptr);
+    DeleteFileW(log.c_str());
+    bool copied = CopyFileW((g_exeDir + L"FangCangTipTest.exe").c_str(), (dir + L"\\FangCangTipTest.exe").c_str(), FALSE) &&
+                  CopyFileW((g_exeDir + L"FangCang.dll").c_str(), (dir + L"\\FangCang.dll").c_str(), FALSE) &&
+                  CopyFileW((g_exeDir + L"data\\system.fcd").c_str(), (dir + L"\\data\\system.fcd").c_str(), FALSE);
+    DWORD code = 1;
+    copied = copied && RunHidden(L"icacls \"" + dir + L"\" /grant *S-1-15-2-1:(OI)(CI)RX /T /Q", 30000, &code) && code == 0;
+    Check(copied, "商店程式測試：準備可讓 AppContainer 讀取的資料夾");
+    if (!copied) return;
+
+    SetTestOption(L"Speech", 1);
+    // 測試用的方倉助手：發音寫進記錄檔，使用者資料放暫存資料夾。
+    SetEnvironmentVariableW(L"FANGCANG_SPEECH_LOG", log.c_str());
+    std::wstring cmd = L"\"" + std::wstring(helper) + L"\" --background --user-dir \"" + dir + L"\\user\" --system \"" + dir +
+                       L"\\data\\system.fcd\"";
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION helperPi = {};
+    const bool helperStarted =
+        CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &helperPi) != FALSE;
+    SetEnvironmentVariableW(L"FANGCANG_SPEECH_LOG", nullptr);
+    Check(helperStarted, "商店程式測試：啟動方倉助手");
+    if (!helperStarted) return;
+    Sleep(1500);  // 等方倉助手建立管道
+
+    const wchar_t* profile = L"FangCang.TipTest";
+    PSID sid = nullptr;
+    HRESULT hr = CreateAppContainerProfile(profile, L"FangCang TipTest", L"FangCang TipTest", nullptr, 0, &sid);
+    if (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) hr = DeriveAppContainerSidFromAppContainerName(profile, &sid);
+    DWORD childCode = 99;
+    if (SUCCEEDED(hr)) {
+        SECURITY_CAPABILITIES caps = {};
+        caps.AppContainerSid = sid;
+        SIZE_T attrSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+        std::vector<BYTE> attrBuf(attrSize);
+        auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+        STARTUPINFOEXW six = {};
+        six.StartupInfo.cb = sizeof(six);
+        if (InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+            UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &caps, sizeof(caps),
+                                      nullptr, nullptr)) {
+            six.lpAttributeList = attrs;
+            std::wstring child = L"\"" + dir + L"\\FangCangTipTest.exe\" --appcontainer-child";
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessW(nullptr, child.data(), nullptr, nullptr, FALSE,
+                               EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, dir.c_str(),
+                               &six.StartupInfo, &pi)) {
+                WaitForSingleObject(pi.hProcess, 30000);
+                GetExitCodeProcess(pi.hProcess, &childCode);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            DeleteProcThreadAttributeList(attrs);
+        }
+        FreeSid(sid);
+    }
+    std::printf("       AppContainer 子行程結束代碼：%lu\n", childCode);
+    Check(childCode != 99 && !(childCode & 8), "商店程式測試：在 AppContainer 裡啟用文字服務");
+    Check(childCode != 99 && !(childCode & 2), "AppContainer 讀得到 HKCU 的方倉選項");
+    Check(childCode == 0, "AppContainer 裡打字送出「我」");
+
+    // 等方倉助手處理完，再讀記錄檔。
+    std::string spoken;
+    for (int i = 0; i < 30 && spoken.empty(); ++i) {
+        Sleep(100);
+        HANDLE h = CreateFileW(log.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        char buf[256];
+        DWORD got = 0;
+        if (ReadFile(h, buf, sizeof(buf), &got, nullptr)) spoken.assign(buf, got);
+        CloseHandle(h);
+    }
+    std::printf("       方倉助手收到：%s\n", spoken.c_str());
+    Check(spoken.find(Utf8(L"我")) != std::string::npos, "AppContainer 裡送出的字，方倉助手收到並要唸");
+
+    TerminateProcess(helperPi.hProcess, 0);
+    WaitForSingleObject(helperPi.hProcess, 5000);
+    CloseHandle(helperPi.hThread);
+    CloseHandle(helperPi.hProcess);
+    DeleteAppContainerProfile(profile);
+    SetTestOption(L"Speech", 0);
+}
+
 }  // namespace
 
-int wmain() {
-    SetConsoleOutputCP(CP_UTF8);
-    AddVectoredExceptionHandler(1, ShowDebugStrings);
+int wmain(int argc, wchar_t** argv) {
+    const bool acChild = argc > 1 && wcscmp(argv[1], L"--appcontainer-child") == 0;
+    if (!acChild) {
+        SetConsoleOutputCP(CP_UTF8);
+        AddVectoredExceptionHandler(1, ShowDebugStrings);
+    }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
+    if (acChild) {
+        // 選項機碼與使用者資料夾沿用父行程的環境變數。
+        wchar_t buf[256];
+        DWORD n = GetEnvironmentVariableW(L"FANGCANG_OPTIONS_KEY", buf, ARRAYSIZE(buf));
+        if (n > 0 && n < ARRAYSIZE(buf)) g_optionsKey = buf;
+        wchar_t path[MAX_PATH];
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        std::wstring dll(path);
+        dll = dll.substr(0, dll.find_last_of(L'\\') + 1) + L"FangCang.dll";
+        HMODULE mod = LoadLibraryW(dll.c_str());
+        auto gco = mod ? reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(mod, "DllGetClassObject")) : nullptr;
+        const int r = gco ? AppContainerChild(gco) : 8;
+        CoUninitialize();
+        return r;
+    }
     SetupTestEnvironment();
 
     wchar_t path[MAX_PATH];
@@ -1112,6 +1472,7 @@ int wmain() {
 
     TestComObject(getClassObject, canUnload);
     TestTyping(getClassObject);
+    TestAppContainerSpeech();
 
     CleanupTestEnvironment();
     CoUninitialize();

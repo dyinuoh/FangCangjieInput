@@ -11,6 +11,7 @@
 | `cangjie5.tsv` 的碼與字 | [rime-cangjie](https://github.com/rime/rime-cangjie) `cangjie5.base.dict.yaml`（commit `fcb3d7dd`，SHA-256 `0b7a8017…97772799`）；單字碼表《五倉世紀》原出 chinesecj.com | 檔頭標「License: GPL」；repo 的 LICENSE 為 LGPL-3.0（全文見 `licenses/rime-cangjie-LGPL-3.0.txt`），原檔頭見 `licenses/cangjie5-rime-header.txt` | 倉頡五代單字碼表 |
 | `cangjie5.tsv` 的頻率欄 | 小麥注音 `phrase.occ`，同上 | MIT，同上 | 單字頻率 |
 | `cangjie5-stem.tsv` | rime-cangjie `cangjie5.stem.dict.yaml`（commit `fcb3d7dd`，SHA-256 `a1520835…bbd49b8a`）；惜緣製作、佛振修訂的倉頡五代構詞碼表 | 同上 | 構詞碼表：算詞碼時取代單字碼 |
+| `zhuyin.tsv` | 小麥注音 `Source/Data/BPMFBase.txt`（commit `34fad820`，SHA-256 `0acea111…ccae29bd`）、`heterophony1.list`／`2`／`3`（`dd56ab4c…6942fcd5`、`164e7ed7…bb852a53`、`8be3f37f…68a32cd9`）、`BPMFMappings.txt`（`0972cc95…a7801a78`），加上 `phrase.occ` 的詞頻 | MIT，同上 | 打字發音的「唸注音」：每字的讀音與常用程度 |
 
 ## 產生方式
 
@@ -38,6 +39,7 @@ cargo run --release -p dictc -- import-words --freq phrase.occ -o data/words.tsv
 | [SQLite](https://sqlite.org/)（經 libsqlite3-sys 的 `bundled` 編入） | libsqlite3-sys 0.35 | 公有領域 | 使用者資料庫 `user.db` |
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.37 | MIT | SQLite 的 Rust 介面 |
 | [windows-sys](https://github.com/microsoft/windows-rs) | 0.61 | MIT 或 Apache-2.0 | Win32 API 宣告 |
+| [windows](https://github.com/microsoft/windows-rs) | 0.62 | MIT 或 Apache-2.0 | WinRT 語音合成（打字發音） |
 
 以上授權皆與 GPL-3.0 相容；發佈安裝程式時一併附上各自的授權文字（M4 安裝程式處理）。
 
@@ -53,3 +55,13 @@ cargo run --release -p dictc -- import-rime-stem cangjie5.stem.dict.yaml -o data
 - 構詞碼表依五代碼編成；三代碼表只對三代碼與五代碼相同的字套用（607 字）。
 - rime-cangjie 的 `cangjie5.extended`（擴充字）未收。
 - 原始 yaml 不放進版本庫（`.gitignore` 的 `data/rime-cangjie/`），需要重新產生時從上列 commit 下載。
+
+## 注音表的產生方式
+
+```powershell
+cargo run --release -p dictc -- import-zhuyin BPMFBase.txt --h1 heterophony1.list --h2 heterophony2.list --h3 heterophony3.list --mappings BPMFMappings.txt --freq phrase.occ -o data/zhuyin.tsv
+```
+
+- 26,492 筆讀音、21,744 字。常用程度 = 多音字排序（heterophony 檔的先後）為主，再以含該讀音的詞在 phrase.occ 中的次數為輔。
+- 唸注音時每字最多唸三個讀音，依常用程度排序。
+- 原始檔不放進版本庫（`.gitignore` 的 `data/mcbopomofo/`），需要重新產生時從上列 commit 下載。

@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::{format_clock, format_date, from_wide, w};
-use crate::{grant_app_containers, settings, system_dict_path, user_dir, Args};
+use crate::{grant_app_containers, settings, speech, speech_ui, system_dict_path, user_dir, Args};
 
 const CLASS: &str = "FangCangHelperWnd";
 const WM_TRAY: u32 = WM_APP + 1;
@@ -54,6 +54,7 @@ const ID_TABLES_LABEL: i32 = 109;
 const ID_TABLES: i32 = 110;
 const ID_QUICK_LABEL: i32 = 111;
 const ID_QUICK: i32 = 112;
+const ID_SPEECH: i32 = 113;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -72,6 +73,8 @@ const ID_HINT: i32 = 213;
 const MENU_OPEN: usize = 1;
 const MENU_MERGE: usize = 2;
 const MENU_EXIT: usize = 3;
+const MENU_SPEECH: usize = 4;
+const MENU_SPEECH_SETTINGS: usize = 5;
 
 struct App {
     hwnd: HWND,
@@ -374,6 +377,7 @@ fn create_controls(hwnd: HWND) {
         0,
         ID_HINT,
     );
+    create_child(hwnd, "BUTTON", "發音設定…", button, 0, ID_SPEECH);
 
     create_child(hwnd, "BUTTON", "使用者詞", group, 0, ID_WORDS_GROUP);
     create_child(hwnd, "STATIC", "詞：", 0, 0, ID_WORD_LABEL);
@@ -403,7 +407,7 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "立即合併", button, 0, ID_MERGE);
 }
 
-fn make_font(dpi: i32, weight: i32) -> HFONT {
+pub(crate) fn make_font(dpi: i32, weight: i32) -> HFONT {
     let face = w("Microsoft JhengHei UI");
     // SAFETY: 有效字型名稱。
     unsafe {
@@ -463,7 +467,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 3 + l.px(30) + gap;
+    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 3 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [ID_PREEDIT, ID_ASSOC, ID_CHARFIRST, ID_LEARNING, ID_AUTOSTART] {
@@ -477,6 +481,8 @@ fn layout(hwnd: HWND) {
         y += row + l.px(4);
     }
     place(ID_HINT, inner, y + l.px(2), cw - 2 * inner, row);
+    y += row + l.px(4);
+    place(ID_SPEECH, inner, y, l.px(130), row + 2);
     y = m + opt_h + gap;
 
     // 使用者詞群組：撐滿剩下的高度，狀態列在最下面。
@@ -715,9 +721,17 @@ fn tray_menu(hwnd: HWND) {
     // SAFETY: 建立、顯示、銷毀一個彈出選單。
     unsafe {
         let menu = CreatePopupMenu();
-        for (id, text) in [(MENU_OPEN, "開啟方倉助手"), (MENU_MERGE, "立即合併學習記錄"), (MENU_EXIT, "結束")] {
+        let speech_on = settings::get(settings::SPEECH) != 0;
+        for (id, text) in [
+            (MENU_OPEN, "開啟方倉助手"),
+            (MENU_SPEECH, "打字時發音"),
+            (MENU_SPEECH_SETTINGS, "發音設定…"),
+            (MENU_MERGE, "立即合併學習記錄"),
+            (MENU_EXIT, "結束"),
+        ] {
             let t = w(text);
-            AppendMenuW(menu, MF_STRING, id, t.as_ptr());
+            let flags = if id == MENU_SPEECH && speech_on { MF_STRING | MF_CHECKED } else { MF_STRING };
+            AppendMenuW(menu, flags, id, t.as_ptr());
         }
         SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
         let mut pt = POINT { x: 0, y: 0 };
@@ -728,6 +742,12 @@ fn tray_menu(hwnd: HWND) {
         match cmd as usize {
             MENU_OPEN => show_main(hwnd),
             MENU_MERGE => on_merge(hwnd, true, true),
+            MENU_SPEECH => {
+                let on = !speech_on;
+                settings::set(settings::SPEECH, u32::from(on));
+                speech::say(fangcang_helper::speech_text::Kind::Toggle, if on { "發音開" } else { "發音關" });
+            }
+            MENU_SPEECH_SETTINGS => speech_ui::show(hwnd),
             MENU_EXIT => {
                 DestroyWindow(hwnd);
             }
@@ -776,6 +796,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_EXPORT => on_export(hwnd),
                 ID_CLEAR => on_clear(hwnd),
                 ID_MERGE => on_merge(hwnd, true, true),
+                ID_SPEECH => speech_ui::show(hwnd),
                 _ => {}
             }
             0
@@ -910,6 +931,8 @@ pub fn run(args: Args) -> i32 {
             EnableWindow(item(hwnd, id), ok as i32);
         }
         SetTimer(hwnd, MERGE_TIMER, MERGE_INTERVAL_MS, None);
+        // 打字時發音：接收輸入法送來的文字（沒開發音時輸入法不會送）。
+        speech::start(system_dict_path(&args));
         if !args.background {
             ShowWindow(hwnd, SW_SHOW);
         }
@@ -918,6 +941,11 @@ pub fn run(args: Args) -> i32 {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             if IsDialogMessageW(hwnd, &msg) != 0 {
                 continue;
+            }
+            if let Some(sw) = speech_ui::window() {
+                if IsDialogMessageW(sw, &msg) != 0 {
+                    continue;
+                }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

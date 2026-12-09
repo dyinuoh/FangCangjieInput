@@ -44,6 +44,7 @@
     <ClCompile Include="src\Dll.cpp" />
     <ClCompile Include="src\UserStore.cpp" />
     <ClCompile Include="src\Register.cpp" />
+    <ClCompile Include="src\Speech.cpp" />
     <ClCompile Include="src\TextService.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -59,6 +60,7 @@
     <ClInclude Include="src\Log.h" />
     <ClInclude Include="src\UserStore.h" />
     <ClInclude Include="src\Register.h" />
+    <ClInclude Include="src\Speech.h" />
     <ClInclude Include="src\TextService.h" />
   </ItemGroup>
   <ItemGroup>

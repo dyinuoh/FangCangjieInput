@@ -8,6 +8,7 @@
 //!   FangCang.exe --merge         合併一次學習記錄並產生快照後結束（結束代碼 0 = 成功）
 //!   FangCang.exe --setup [--add-tip]  安裝程式用：開機啟動、建立使用者資料夾，並可加入輸入法清單
 //!   FangCang.exe --cleanup       移除程式用：取消開機啟動、從輸入法清單移除
+//!   FangCang.exe --speak-test <文字> [--wav <檔案>]  用目前的語音設定唸一段文字（或存成 WAV）後結束
 //!   --user-dir <資料夾>          使用者資料夾（預設 %LOCALAPPDATA%\FangCang）
 //!   --system <system.fcd>        系統詞庫（預設為程式旁的 data\system.fcd）
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -16,6 +17,10 @@
 mod settings;
 #[cfg(windows)]
 mod setup;
+#[cfg(windows)]
+mod speech;
+#[cfg(windows)]
+mod speech_ui;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -33,6 +38,8 @@ pub struct Args {
     pub cleanup: bool,
     pub user_dir: Option<PathBuf>,
     pub system: Option<PathBuf>,
+    pub speak_test: Option<String>,
+    pub wav: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
@@ -47,6 +54,8 @@ fn parse_args() -> Args {
             "--cleanup" => a.cleanup = true,
             "--user-dir" => a.user_dir = it.next().map(PathBuf::from),
             "--system" => a.system = it.next().map(PathBuf::from),
+            "--speak-test" => a.speak_test = it.next(),
+            "--wav" => a.wav = it.next().map(PathBuf::from),
             _ => {}
         }
     }
@@ -75,10 +84,12 @@ pub fn system_dict_path(args: &Args) -> PathBuf {
 }
 
 /// 讓商店程式（AppContainer）內的輸入法也能寫入學習記錄、讀取快照：
-/// 授權 ALL APPLICATION PACKAGES（S-1-15-2-1）修改使用者資料夾（子項目繼承）。
+/// 授權 ALL APPLICATION PACKAGES（S-1-15-2-1）修改使用者資料夾（子項目繼承），
+/// 並讀取選項機碼 HKCU\Software\FangCang。
 pub fn grant_app_containers(dir: &std::path::Path) {
     #[cfg(windows)]
     {
+        settings::grant_app_containers_read();
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("icacls")
@@ -117,6 +128,10 @@ fn main() {
     #[cfg(windows)]
     if args.setup {
         std::process::exit(setup::setup(args.add_tip, &user_dir(&args)));
+    }
+    #[cfg(windows)]
+    if let Some(text) = &args.speak_test {
+        std::process::exit(speech::speak_test(text, args.wav.as_deref()));
     }
     #[cfg(windows)]
     if args.cleanup {

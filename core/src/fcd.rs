@@ -52,6 +52,8 @@ pub const FOLLOW_ID: u32 = 34;
 pub const RUNS_ID: u32 = 35;
 /// 接續紀錄鍵中前後兩段的分隔字元。
 pub const FOLLOW_SEP: char = '\u{1f}';
+/// 系統詞庫：單字的注音讀音（「字\t注音」→ 讀音的常用程度，越大越常用）。發音的學習功能用。
+pub const ZHUYIN_ID: u32 = 36;
 
 fn is_text_table(id: u32) -> bool {
     (32..48).contains(&id)
@@ -497,6 +499,17 @@ impl Dict {
             }
         }
         out
+    }
+
+    /// 一個字的注音讀音，常用的在前（同樣常用時依注音排序）。詞庫沒有注音表或查不到時回傳空的。
+    pub fn zhuyin_of(&self, ch: &str) -> Vec<&str> {
+        if ch.is_empty() {
+            return Vec::new();
+        }
+        let mut v = self.text_prefix(ZHUYIN_ID, &format!("{ch}\t"));
+        v.retain(|(z, _)| !z.is_empty() && !z.contains('\t'));
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        v.into_iter().map(|(z, _)| z).collect()
     }
 
     /// lexicon 全部頻率的總和（把頻率換成機率用）。
@@ -1109,5 +1122,22 @@ pub(crate) mod tests {
         assert_eq!(a, [("日", 5), ("曰", 3)]);
         assert_eq!(d.lexicon_len(), 1);
         assert_eq!(d.word_freq("日"), Some(5));
+    }
+
+    #[test]
+    fn zhuyin_readings_sorted_by_rank() {
+        let z = vec![
+            ("行	ㄏㄤˊ".to_string(), 2),
+            ("行	ㄒㄧㄥˊ".to_string(), 3),
+            ("行	ㄏㄤˋ".to_string(), 0),
+            ("行人	ㄒㄧㄥˊ".to_string(), 9),
+            ("明	ㄇㄧㄥˊ".to_string(), 3),
+        ];
+        let bytes = write_ext(&[(TableId::Cangjie3, vec![se("a", "日", 1)])], &[(ZHUYIN_ID, z)], 0).unwrap();
+        let d = Dict::from_bytes(&bytes).unwrap();
+        assert_eq!(d.zhuyin_of("行"), ["ㄒㄧㄥˊ", "ㄏㄤˊ", "ㄏㄤˋ"]);
+        assert_eq!(d.zhuyin_of("明"), ["ㄇㄧㄥˊ"]);
+        assert!(d.zhuyin_of("日").is_empty());
+        assert!(d.zhuyin_of("").is_empty());
     }
 }

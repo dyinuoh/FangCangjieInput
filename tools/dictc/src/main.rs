@@ -11,9 +11,13 @@
 //!     把 RIME 構詞碼表（text<Tab>code<Tab>stem）轉成 `構詞碼<Tab>字<Tab>五代碼`。
 //! dictc import-words --freq phrase.occ -o data/words.tsv
 //!     從小麥注音 phrase.occ 取出兩字以上、全為漢字且次數大於 0 的詞，寫成 `詞<Tab>頻率`。
+//! dictc import-zhuyin <BPMFBase.txt> --h1 heterophony1.list --h2 heterophony2.list --h3 heterophony3.list
+//!             [--mappings BPMFMappings.txt --freq phrase.occ] -o data/zhuyin.tsv
+//!     從小麥注音的單字讀音表取出漢字的注音，寫成 `字<Tab>注音<Tab>常用程度`；
+//!     多音字依 heterophony1～3（第一～三常用讀音）排名，同名次再比該讀音在詞裡出現的次數。
 //! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--stem data/cangjie5-stem.tsv]
-//!             [--words data/words.tsv] -o system.fcd
-//!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表。
+//!             [--words data/words.tsv] [--zhuyin data/zhuyin.tsv] -o system.fcd
+//!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表、注音表。
 //! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
 //! dictc type <system.fcd> "<碼> <碼> …"
@@ -36,7 +40,8 @@ fn usage() -> String {
      dictc import-rime <cangjie5.base.dict.yaml> [--freq phrase.occ] -o <輸出.tsv>\n  \
      dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] -o <system.fcd>\n  \
+     dictc import-zhuyin <BPMFBase.txt> [--h1 heterophony1.list] [--h2 …] [--h3 …] [--mappings BPMFMappings.txt --freq phrase.occ] -o <zhuyin.tsv>\n  \
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] -o <system.fcd>\n  \
      dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
        dictc type <system.fcd> \"<碼> <碼> …\""
         .to_string()
@@ -291,7 +296,126 @@ fn read_words(path: &str) -> Result<Vec<(String, u32)>> {
     Ok(v)
 }
 
-/// 每個字最多取幾個碼、每個詞最多產生幾組詞碼（多碼字的組合）。
+/// 注音符號（含聲調與輕聲記號）。
+fn is_zhuyin(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| matches!(c, '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}' | 'ˊ' | 'ˇ' | 'ˋ' | '˙'))
+}
+
+/// 小麥注音 heterophony 清單：每行 `字 注音`。
+fn read_heterophony(path: &str) -> Result<Vec<(String, String)>> {
+    Ok(read_text(path)?
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split_whitespace();
+            match (p.next(), p.next()) {
+                (Some(c), Some(z)) => Some((c.to_string(), z.to_string())),
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+/// 從 BPMFBase.txt（`字 注音 拼音 鍵 編碼`）取出單一漢字的讀音，依 heterophony 清單給常用程度。
+fn parse_zhuyin(base: &str, ranks: &HashMap<(String, String), u32>) -> Vec<(String, String, u32)> {
+    let mut out: Vec<(String, String, u32)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in base.lines() {
+        let mut p = line.split_whitespace();
+        let (Some(ch), Some(z)) = (p.next(), p.next()) else { continue };
+        if !single_char(ch) || !ch.chars().all(is_han) || !is_zhuyin(z) {
+            continue;
+        }
+        if seen.insert((ch.to_string(), z.to_string())) {
+            let rank = ranks.get(&(ch.to_string(), z.to_string())).copied().unwrap_or(0);
+            out.push((ch.to_string(), z.to_string(), rank));
+        }
+    }
+    out
+}
+
+/// 每個（字, 讀音）在詞裡出現的總次數：BPMFMappings（`詞 注音 注音 …`）配上 phrase.occ 的詞頻。
+fn reading_usage(mappings: &str, freq: &HashMap<String, u32>) -> HashMap<(String, String), u64> {
+    let mut usage: HashMap<(String, String), u64> = HashMap::new();
+    for line in mappings.lines() {
+        let mut p = line.split_whitespace();
+        let Some(word) = p.next() else { continue };
+        let readings: Vec<&str> = p.collect();
+        let chars: Vec<char> = word.chars().collect();
+        if chars.len() != readings.len() {
+            continue;
+        }
+        let n = u64::from(freq.get(word).copied().unwrap_or(0));
+        if n == 0 {
+            continue;
+        }
+        for (c, z) in chars.iter().zip(readings) {
+            *usage.entry((c.to_string(), z.to_string())).or_default() += n;
+        }
+    }
+    usage
+}
+
+/// 常用程度：heterophony 名次（第一常用 3 … 第三 1）優先，同名次再比詞中出現次數。
+const USAGE_CAP: u64 = 99_999_999;
+fn zhuyin_rank(rank: u32, usage: u64) -> u32 {
+    rank * 100_000_000 + usage.min(USAGE_CAP) as u32
+}
+
+fn import_zhuyin(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
+    let [src] = pos else { return Err(usage()) };
+    let out = opts.get("o").ok_or_else(usage)?;
+    let mut ranks = HashMap::new();
+    for (name, rank) in [("h3", 1), ("h2", 2), ("h1", 3)] {
+        if let Some(p) = opts.get(name) {
+            for key in read_heterophony(p)? {
+                ranks.insert(key, rank);
+            }
+        }
+    }
+    let usage = match (opts.get("mappings"), opts.get("freq")) {
+        (Some(m), Some(f)) => reading_usage(&read_text(m)?, &read_freq(f)?),
+        _ => HashMap::new(),
+    };
+    let ranks: HashMap<(String, String), u32> = {
+        let mut keys: Vec<&(String, String)> = ranks.keys().chain(usage.keys()).collect();
+        keys.sort();
+        keys.dedup();
+        keys.into_iter()
+            .map(|k| (k.clone(), zhuyin_rank(ranks.get(k).copied().unwrap_or(0), usage.get(k).copied().unwrap_or(0))))
+            .collect()
+    };
+    let rows = parse_zhuyin(&read_text(src)?, &ranks);
+    let mut s = String::new();
+    s.push_str("# 方倉輸入法注音表：字<Tab>注音<Tab>常用程度（越大越常用）\n");
+    s.push_str("# 由 tools/dictc import-zhuyin 產生，來源與授權見 data/LICENSES.md\n");
+    for (c, z, r) in &rows {
+        s.push_str(&format!("{c}\t{z}\t{r}\n"));
+    }
+    fs::write(out, s).map_err(|e| format!("寫入 {out} 失敗：{e}"))?;
+    eprintln!("已寫入 {out}：{} 筆讀音", rows.len());
+    Ok(())
+}
+
+/// 讀 `字<Tab>注音<Tab>常用程度` 檔，轉成注音表的條目（「字\t注音」→ 常用程度）。
+fn read_zhuyin(path: &str) -> Result<Vec<(String, u32)>> {
+    let mut v = Vec::new();
+    for (i, line) in read_text(path)?.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        let bad = || format!("{path} 第 {} 行格式錯誤：{line}", i + 1);
+        if f.len() != 3 || !single_char(f[0]) || !is_zhuyin(f[1]) {
+            return Err(bad());
+        }
+        let rank = f[2].parse::<u32>().map_err(|_| bad())?;
+        v.push((format!("{}\t{}", f[0], f[1]), rank));
+    }
+    Ok(v)
+}
+
 /// 讀 `碼<Tab>字<Tab>頻率` 檔；# 開頭與空行略過。
 fn read_tsv(path: &str) -> Result<Vec<SourceEntry>> {
     let mut v = Vec::new();
@@ -365,7 +489,13 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         return Err(usage());
     }
     lexicon.extend(words.iter().cloned());
-    let bytes = fcd::write(&tables, &lexicon).map_err(|e| format!("編譯失敗：{e}"))?;
+    let zhuyin = match opts.get("zhuyin") {
+        Some(p) => read_zhuyin(p)?,
+        None => Vec::new(),
+    };
+    let zhuyin_len = zhuyin.len();
+    let texts = vec![(fcd::LEXICON_ID, lexicon), (fcd::ZHUYIN_ID, zhuyin)];
+    let bytes = fcd::write_ext(&tables, &texts, 0).map_err(|e| format!("編譯失敗：{e}"))?;
     // 寫出前先用讀取端驗證一次。
     let dict = Dict::from_bytes(&bytes).map_err(|e| format!("編譯結果驗證失敗：{e}"))?;
     fs::write(out, &bytes).map_err(|e| format!("寫入 {out} 失敗：{e}"))?;
@@ -373,6 +503,9 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         eprintln!("{id:?}：{} 筆", dict.entry_count(id));
     }
     eprintln!("字詞頻率表：{} 筆", dict.lexicon_len());
+    if zhuyin_len > 0 {
+        eprintln!("注音表：{} 筆", dict.text_entries(fcd::ZHUYIN_ID).len());
+    }
     eprintln!("已寫入 {out}（{} bytes）", bytes.len());
     Ok(())
 }
@@ -448,6 +581,7 @@ fn main() -> ExitCode {
             "import-rime" => import_rime(&pos, &opts),
             "import-rime-stem" => import_rime_stem(&pos, &opts),
             "import-words" => import_words(&opts),
+            "import-zhuyin" => import_zhuyin(&pos, &opts),
             "build" => build(&opts),
             "lookup" => lookup(&pos, &opts),
             "type" => simulate(&pos),
@@ -516,5 +650,30 @@ mod tests {
         assert!(!is_code(""));
         assert!(!is_code("abcdefg"));
         assert!(!is_code("a,"));
+    }
+
+    #[test]
+    fn imports_zhuyin_with_ranks() {
+        let base = "ㄝ ㄝ e , big5\n行 ㄏㄤˋ hang4 c;4 big5\n行 ㄒㄧㄥˊ xing2 vu/6 big5\n重 ㄓㄨㄥˋ zhong4 5j/4 big5\n\
+                    重 ㄔㄨㄥˊ chong2 tj/6 big5\n行 ㄒㄧㄥˊ xing2 vu/6 utf8\nab ㄚ a 8 big5\n";
+        let freq: HashMap<String, u32> = [("重要".to_string(), 50), ("重新".to_string(), 20)].into();
+        let usage = reading_usage("重要 ㄓㄨㄥˋ ㄧㄠˋ\n重新 ㄔㄨㄥˊ ㄒㄧㄣ\n壞行 ㄏㄨㄞˋ\n", &freq);
+        assert_eq!(usage.get(&("重".to_string(), "ㄓㄨㄥˋ".to_string())), Some(&50));
+        let mut ranks: HashMap<(String, String), u32> = HashMap::new();
+        ranks.insert(("行".into(), "ㄒㄧㄥˊ".into()), zhuyin_rank(3, 0));
+        for (k, n) in &usage {
+            ranks.insert(k.clone(), zhuyin_rank(0, *n));
+        }
+        let rows = parse_zhuyin(base, &ranks);
+        assert_eq!(
+            rows,
+            [
+                ("行".to_string(), "ㄏㄤˋ".to_string(), 0),
+                ("行".to_string(), "ㄒㄧㄥˊ".to_string(), 300_000_000),
+                ("重".to_string(), "ㄓㄨㄥˋ".to_string(), 50),
+                ("重".to_string(), "ㄔㄨㄥˊ".to_string(), 20),
+            ]
+        );
+        assert!(is_zhuyin("ㄇㄧㄥˊ") && is_zhuyin("˙ㄉㄜ") && !is_zhuyin("ming") && !is_zhuyin(""));
     }
 }
