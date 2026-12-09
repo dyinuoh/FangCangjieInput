@@ -11,6 +11,7 @@
 
 #include "CandidateListUI.h"
 #include "CoreEngine.h"
+#include "LangBarButton.h"
 #include "Speech.h"
 
 namespace fc {
@@ -81,7 +82,9 @@ private:
     void ToggleChinese(ITfContext* ctx);
     void ToggleFullWidth();
     // 工作列輸入指示器的右鍵選單。
+    std::vector<LangBarMenuItem> ModeMenuItems();
     void ShowModeMenu(POINT pt);
+    HWND FocusedContextWindow() const;
     void RunModeMenuCommand(UINT cmd);
     // Ctrl+Alt+=：把組字區已選好的字（沒有時用選取的文字）加成使用者詞，並顯示結果。
     void AddWord(ITfContext* ctx);

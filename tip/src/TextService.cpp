@@ -176,7 +176,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     langBar_ = new (std::nothrow) LangBarButton(
         [this]() -> uint32_t { return engine_ ? engine_->Mode() : 0; },
         [this]() { ToggleChinese(compositionContext_.Get()); },
-        [this](POINT pt) { ShowModeMenu(pt); });
+        [this]() { return ModeMenuItems(); }, [this](POINT pt) { ShowModeMenu(pt); },
+        [this](UINT id) { RunModeMenuCommand(id); });
     ComPtr<ITfLangBarItemMgr> langBarMgr;
     if (langBar_ && SUCCEEDED(threadMgr_.As(&langBarMgr)))
         langBarAdded_ = SUCCEEDED(langBarMgr->AddItem(langBar_));
@@ -505,42 +506,71 @@ const wchar_t* HotkeyLabel(DWORD hotkey) {
 }
 }  // namespace
 
-void TextService::ShowModeMenu(POINT pt) {
+std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     speech_.Reload();
     const uint32_t mode = engine_ ? engine_->Mode() : 0;
-    const UINT noEngine = engine_ ? 0 : MF_GRAYED;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    AppendMenuW(menu, MF_STRING | noEngine | ((mode & FC_MODE_CHINESE) ? MF_CHECKED : 0), kMenuChinese,
-                L"中文\tShift");
-    AppendMenuW(menu, MF_STRING | noEngine | ((mode & FC_MODE_FULLWIDTH) ? MF_CHECKED : 0), kMenuFullWidth,
-                L"全形\tShift+空白");
-    const std::wstring speechLabel = std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey);
-    AppendMenuW(menu, MF_STRING | (speech_.options().enabled ? MF_CHECKED : 0), kMenuSpeech, speechLabel.c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuHelper, L"方倉助手（選項與使用者詞）…");
-    AppendMenuW(menu, MF_STRING, kMenuSpeechSettings, L"發音設定…");
+    std::vector<LangBarMenuItem> items;
+    items.push_back({kMenuChinese, L"中文\tShift", (mode & FC_MODE_CHINESE) != 0, !engine_});
+    items.push_back({kMenuFullWidth, L"全形\tShift+空白", (mode & FC_MODE_FULLWIDTH) != 0, !engine_});
+    items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
+                     speech_.options().enabled, false});
+    items.push_back({});
+    items.push_back({kMenuHelper, L"方倉助手（選項與使用者詞）…", false, false});
+    items.push_back({kMenuSpeechSettings, L"發音設定…", false, false});
+    return items;
+}
 
+// 目前有焦點的文件所在的視窗（選單的擁有者）。
+HWND TextService::FocusedContextWindow() const {
+    HWND wnd = nullptr;
+    ComPtr<ITfDocumentMgr> doc;
+    ComPtr<ITfContext> ctx;
+    ComPtr<ITfContextView> view;
+    if (threadMgr_ && SUCCEEDED(threadMgr_->GetFocus(&doc)) && doc && SUCCEEDED(doc->GetTop(&ctx)) && ctx &&
+        SUCCEEDED(ctx->GetActiveView(&view)) && view)
+        view->GetWnd(&wnd);
+    if (!wnd) wnd = GetFocus();
+    if (!wnd) {
+        HWND fg = GetForegroundWindow();
+        if (fg && GetWindowThreadProcessId(fg, nullptr) == GetCurrentThreadId()) wnd = fg;
+    }
+    return wnd;
+}
+
+void TextService::ShowModeMenu(POINT pt) {
     UINT cmd = 0;
     wchar_t test[16];
     if (GetEnvironmentVariableW(L"FANGCANG_TEST_MENU", test, ARRAYSIZE(test)) > 0) {
         cmd = static_cast<UINT>(_wtoi(test));  // 整合測試：不顯示選單，直接執行這一項
     } else {
-        // 選單需要本執行緒的視窗當擁有者；用一個看不見的暫時視窗，結束後把前景還給原本的視窗。
-        HWND prev = GetForegroundWindow();
-        HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, pt.x, pt.y, 0, 0, nullptr, nullptr,
-                                     g_hInst, nullptr);
-        if (owner) {
-            SetForegroundWindow(owner);
-            cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
-                                                               TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
-                                                     pt.x, pt.y, owner, nullptr));
-            PostMessageW(owner, WM_NULL, 0, 0);
-            DestroyWindow(owner);
-            if (prev && IsWindow(prev)) SetForegroundWindow(prev);
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        for (const LangBarMenuItem& item : ModeMenuItems()) {
+            if (item.id == 0) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            } else {
+                AppendMenuW(menu, MF_STRING | (item.checked ? MF_CHECKED : 0) | (item.grayed ? MF_GRAYED : 0), item.id,
+                            item.text.c_str());
+            }
         }
+        // 選單的擁有者要是本執行緒的視窗：用文件所在的視窗；找不到時用一個看不見的暫時視窗。
+        HWND owner = FocusedContextWindow();
+        HWND temp = nullptr;
+        if (!owner) {
+            temp = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, pt.x, pt.y, 0, 0, nullptr, nullptr,
+                                   g_hInst, nullptr);
+            owner = temp;
+        }
+        if (owner) {
+            cmd = static_cast<UINT>(
+                TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, owner, nullptr));
+            if (!cmd && GetLastError() != ERROR_SUCCESS) LogF(L"右鍵選單顯示失敗：%lu", GetLastError());
+        } else {
+            Log(L"右鍵選單找不到擁有者視窗");
+        }
+        if (temp) DestroyWindow(temp);
+        DestroyMenu(menu);
     }
-    DestroyMenu(menu);
     RunModeMenuCommand(cmd);
 }
 

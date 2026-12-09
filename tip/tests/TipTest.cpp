@@ -155,6 +155,33 @@ private:
     std::vector<std::string> msgs_;
 };
 
+// 假的 ITfMenu：記下輸入指示器的右鍵選單（InitMenu）加了哪些項目。
+class FakeMenu final : public ITfMenu {
+public:
+    struct Item {
+        UINT id;
+        DWORD flags;
+        std::wstring text;
+    };
+    std::vector<Item> items;
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == IID_IUnknown || riid == IID_ITfMenu) {
+            *ppv = static_cast<ITfMenu*>(this);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP AddMenuItem(UINT uId, DWORD dwFlags, HBITMAP, HBITMAP, const WCHAR* pch, ULONG cch,
+                             ITfMenu** ppMenu) override {
+        items.push_back({uId, dwFlags, pch ? std::wstring(pch, cch) : std::wstring()});
+        if (ppMenu) *ppMenu = nullptr;
+        return S_OK;
+    }
+};
+
 std::string Joined(const std::vector<std::string>& v) {
     std::string s;
     for (const auto& m : v) s += "[" + m + "]";
@@ -1214,6 +1241,21 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
             m = sink.Take(1);
             Check(m.size() == 1 && m[0] == "1\topen\tsettings", "方倉助手經管道請它開主視窗");
             Check(menuCommand(L"0") && sink.Take(0).empty(), "選單按 Esc（沒選任何項目）什麼都不做");
+
+            // 系統代為顯示選單的路徑：GetInfo 要有 BTN_MENU、InitMenu 列出項目、OnMenuSelect 執行。
+            TF_LANGBARITEMINFO info{};
+            Check(found && SUCCEEDED(lbItem->GetInfo(&info)) && (info.dwStyle & TF_LBI_STYLE_BTN_MENU) &&
+                      (info.dwStyle & TF_LBI_STYLE_BTN_BUTTON),
+                  "中英按鈕同時是按鈕與選單（輸入指示器才會處理右鍵）");
+            FakeMenu fm;
+            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 6 && fm.items[0].text == L"中文" &&
+                      (fm.items[0].flags & TF_LBMENUF_CHECKED) && fm.items[2].text == L"打字發音" &&
+                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[3].flags & TF_LBMENUF_SEPARATOR) &&
+                      fm.items[5].text == L"發音設定…",
+                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、分隔線、方倉助手、發音設定");
+            Check(found && SUCCEEDED(button->OnMenuSelect(fm.items[4].id)), "OnMenuSelect：方倉助手");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == "1\topen\tsettings", "從系統選單選方倉助手也會請它開主視窗");
         }
         SetTestOption(L"Speech", 0);
         Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "發音測試結束");

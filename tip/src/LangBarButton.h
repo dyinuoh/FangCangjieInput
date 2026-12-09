@@ -7,14 +7,27 @@
 #include <wrl/client.h>
 
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace fc {
 
+// 右鍵選單的一項；id 為 0 表示分隔線。
+struct LangBarMenuItem {
+    UINT id = 0;
+    std::wstring text;
+    bool checked = false;
+    bool grayed = false;
+};
+
 class LangBarButton final : public ITfLangBarItemButton, public ITfSource {
 public:
-    // getMode 回傳 FC_MODE_* 組合；onClick 在使用者點按鈕時呼叫；onMenu 在按右鍵時呼叫（螢幕座標）。
+    // getMode 回傳 FC_MODE_* 組合；onClick 在使用者點按鈕時呼叫。
+    // 右鍵選單：menuItems 列出項目，onMenu 在按右鍵時自己顯示選單（螢幕座標），
+    // onSelect 在系統代為顯示的選單（InitMenu）選了某一項時呼叫。
     LangBarButton(std::function<uint32_t()> getMode, std::function<void()> onClick,
-                  std::function<void(POINT)> onMenu);
+                  std::function<std::vector<LangBarMenuItem>()> menuItems, std::function<void(POINT)> onMenu,
+                  std::function<void(UINT)> onSelect);
 
     // 模式改變後呼叫，請 TSF 重新取圖示與文字。
     void Refresh();
@@ -50,7 +63,9 @@ private:
     LONG ref_ = 1;
     std::function<uint32_t()> getMode_;
     std::function<void()> onClick_;
+    std::function<std::vector<LangBarMenuItem>()> menuItems_;
     std::function<void(POINT)> onMenu_;
+    std::function<void(UINT)> onSelect_;
     Microsoft::WRL::ComPtr<ITfLangBarItemSink> sink_;
 };
 

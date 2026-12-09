@@ -25,8 +25,13 @@ bool TaskbarIsLight() {
 }  // namespace
 
 LangBarButton::LangBarButton(std::function<uint32_t()> getMode, std::function<void()> onClick,
-                             std::function<void(POINT)> onMenu)
-    : getMode_(std::move(getMode)), onClick_(std::move(onClick)), onMenu_(std::move(onMenu)) {
+                             std::function<std::vector<LangBarMenuItem>()> menuItems,
+                             std::function<void(POINT)> onMenu, std::function<void(UINT)> onSelect)
+    : getMode_(std::move(getMode)),
+      onClick_(std::move(onClick)),
+      menuItems_(std::move(menuItems)),
+      onMenu_(std::move(onMenu)),
+      onSelect_(std::move(onSelect)) {
     DllAddRef();
 }
 
@@ -35,7 +40,9 @@ LangBarButton::~LangBarButton() { DllRelease(); }
 void LangBarButton::Detach() {
     getMode_ = nullptr;
     onClick_ = nullptr;
+    menuItems_ = nullptr;
     onMenu_ = nullptr;
+    onSelect_ = nullptr;
     sink_.Reset();
 }
 
@@ -71,7 +78,8 @@ STDMETHODIMP LangBarButton::GetInfo(TF_LANGBARITEMINFO* pInfo) {
     if (!pInfo) return E_INVALIDARG;
     pInfo->clsidService = CLSID_FangCangTextService;
     pInfo->guidItem = GUID_LBI_INPUTMODE;
-    pInfo->dwStyle = TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY;
+    // BTN_MENU：工作列的輸入指示器要有這個樣式才會處理右鍵（依版本呼叫 OnClick 右鍵或 InitMenu）。
+    pInfo->dwStyle = TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY;
     pInfo->ulSort = 0;
     wcscpy_s(pInfo->szDescription, L"方倉輸入法：中英切換");
     return S_OK;
@@ -108,8 +116,29 @@ STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
     return S_OK;
 }
 
-STDMETHODIMP LangBarButton::InitMenu(ITfMenu*) { return S_OK; }
-STDMETHODIMP LangBarButton::OnMenuSelect(UINT) { return S_OK; }
+STDMETHODIMP LangBarButton::InitMenu(ITfMenu* pMenu) {
+    if (!pMenu) return E_INVALIDARG;
+    if (!menuItems_) return S_OK;
+    for (const LangBarMenuItem& item : menuItems_()) {
+        if (item.id == 0) {
+            pMenu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, nullptr, 0, nullptr);
+            continue;
+        }
+        // ITfMenu 沒有快捷鍵欄：去掉 Tab 之後的部分。
+        std::wstring text = item.text.substr(0, item.text.find(L'\t'));
+        DWORD flags = (item.checked ? TF_LBMENUF_CHECKED : 0) | (item.grayed ? TF_LBMENUF_GRAYED : 0);
+        pMenu->AddMenuItem(item.id, flags, nullptr, nullptr, text.c_str(), static_cast<ULONG>(text.size()), nullptr);
+    }
+    return S_OK;
+}
+
+STDMETHODIMP LangBarButton::OnMenuSelect(UINT wID) {
+    if (onSelect_) {
+        auto select = onSelect_;
+        select(wID);
+    }
+    return S_OK;
+}
 
 STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
     if (!phIcon) return E_INVALIDARG;
