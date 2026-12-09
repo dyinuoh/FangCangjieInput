@@ -20,17 +20,26 @@ fangcang-core = { path = "../core" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]
-# 只用在發音：WinRT 語音合成（Windows.Media.SpeechSynthesis）。
+# 發音：WinRT 語音合成（Windows.Media.SpeechSynthesis）；符號面板：Direct2D／DirectWrite（彩色 emoji）。
 windows = { version = "0.62", features = [
     "Foundation",
     "Foundation_Collections",
     "Media_Core",
     "Media_SpeechSynthesis",
     "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_System_WinRT",
 ] }
+# #[implement] 巨集展開時要用到 windows_core。
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",
@@ -44,6 +53,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",

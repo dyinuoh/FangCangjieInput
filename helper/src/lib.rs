@@ -5,8 +5,10 @@
 //! - [`snapshot`]：user.db → user.snap。
 //! - [`speech_text`]：發音訊息的格式與要唸的句子。
 //! - [`panel_msg`]：符號面板與輸入法之間的訊息。
+//! - [`panel_model`]：符號面板的分類與格子。
 
 pub mod merge;
+pub mod panel_model;
 pub mod panel_msg;
 pub mod snapshot;
 pub mod speech_text;

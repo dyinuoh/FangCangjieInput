@@ -166,6 +166,33 @@ pub fn variants<'a>(dict: &'a Dict, base: &str) -> Vec<(&'a str, u32)> {
         .collect()
 }
 
+/// 序列裡的膚色：所有膚色修飾字（U+1F3FB–1F3FF）都相同時回傳 1–5；沒有或不一致時回傳 None。
+pub fn skin_tone_of(s: &str) -> Option<u8> {
+    let mut tone = None;
+    for c in s.chars() {
+        if ('\u{1F3FB}'..='\u{1F3FF}').contains(&c) {
+            let t = (c as u32 - 0x1F3FA) as u8;
+            if tone.is_some_and(|x| x != t) {
+                return None;
+            }
+            tone = Some(t);
+        }
+    }
+    tone
+}
+
+/// 基本形的某個膚色版本：所有膚色修飾字都是這個膚色的第一個變體（雙人 emoji 取兩人同膚色）。
+pub fn toned_variant<'a>(dict: &'a Dict, base: &str, tone: u8) -> Option<&'a str> {
+    variants(dict, base).into_iter().map(|(v, _)| v).find(|v| skin_tone_of(v) == Some(tone))
+}
+
+/// 國旗與地區旗：兩個區域指示符（🇹🇼），或黑旗加標籤字元（英格蘭、蘇格蘭、威爾斯）。
+/// Windows 的 emoji 字型畫不出來：前者畫成兩個字母，後者只畫一面黑旗。
+pub fn is_flag(s: &str) -> bool {
+    s.chars().filter(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(c)).count() >= 2
+        || (s.starts_with('\u{1F3F4}') && s.chars().any(|c| ('\u{E0020}'..='\u{E007F}').contains(&c)))
+}
+
 /// 搜尋結果的相符程度：越大越前面。
 fn match_rank(fields: &str, terms: &[&str], prefix_words: bool) -> Option<u32> {
     let mut parts = fields.split(KEYWORD_SEP);
@@ -284,6 +311,17 @@ pub(crate) mod tests {
     pub(crate) fn sample() -> Dict {
         let bytes = fcd::write_ext(&[(TableId::Cangjie3, vec![fcd::SourceEntry { code: "p".into(), text: "心".into(), freq: 1 }])], &sample_texts(), 0).unwrap();
         Dict::from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn flags_and_skin_tones() {
+        assert!(is_flag("🇹🇼"));
+        assert!(is_flag("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"));
+        assert!(!is_flag("🏴"));
+        assert!(!is_flag("🏳️‍🌈"));
+        assert_eq!(skin_tone_of("👍🏽"), Some(3));
+        assert_eq!(skin_tone_of("🧑🏻‍🤝‍🧑🏿"), None);
+        assert_eq!(skin_tone_of("👍"), None);
     }
 
     #[test]

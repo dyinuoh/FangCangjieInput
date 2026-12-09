@@ -46,6 +46,13 @@ pub struct Args {
     pub speak_test: Option<String>,
     pub wav: Option<PathBuf>,
     pub speech_settings: bool,
+    /// 開發用：把符號面板畫成 BMP 後結束。
+    pub panel_shot: Option<PathBuf>,
+    pub panel_view: Option<String>,
+    pub panel_scale: Option<f32>,
+    pub panel_hover: Option<usize>,
+    pub panel_search: Option<String>,
+    pub panel_tone: Option<u8>,
 }
 
 fn parse_args() -> Args {
@@ -63,6 +70,12 @@ fn parse_args() -> Args {
             "--speak-test" => a.speak_test = it.next(),
             "--wav" => a.wav = it.next().map(PathBuf::from),
             "--speech-settings" => a.speech_settings = true,
+            "--panel-shot" => a.panel_shot = it.next().map(PathBuf::from),
+            "--panel-view" => a.panel_view = it.next(),
+            "--panel-scale" => a.panel_scale = it.next().and_then(|s| s.parse().ok()),
+            "--panel-hover" => a.panel_hover = it.next().and_then(|s| s.parse().ok()),
+            "--panel-search" => a.panel_search = it.next(),
+            "--panel-tone" => a.panel_tone = it.next().and_then(|s| s.parse().ok()),
             _ => {}
         }
     }
@@ -137,6 +150,31 @@ fn main() {
         std::process::exit(setup::setup(args.add_tip, &user_dir(&args)));
     }
     #[cfg(windows)]
+    #[cfg(windows)]
+    if let Some(out) = &args.panel_shot {
+        let code = match fangcang_helper::merge::load_system(&system_dict_path(&args)) {
+            Ok(d) => match panel_ui::snapshot(
+                std::sync::Arc::new(d),
+                out,
+                args.panel_view.as_deref().unwrap_or("最近使用"),
+                args.panel_scale.unwrap_or(1.0),
+                args.panel_hover,
+                args.panel_search.as_deref().unwrap_or(""),
+                args.panel_tone.unwrap_or(0),
+            ) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     if let Some(text) = &args.speak_test {
         std::process::exit(speech::speak_test(text, args.wav.as_deref()));
     }

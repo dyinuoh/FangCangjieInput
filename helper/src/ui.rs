@@ -2,6 +2,7 @@
 //! 方倉助手的視窗與通知區域圖示（純 Win32，不依賴其他執行環境）。
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
@@ -84,7 +85,7 @@ const MENU_SPEECH_SETTINGS: usize = 5;
 struct App {
     hwnd: HWND,
     paths: Paths,
-    system: Option<Dict>,
+    system: Option<Arc<Dict>>,
     store: Option<Store>,
     /// 載入失敗的原因（顯示在狀態列）。
     error: Option<String>,
@@ -153,7 +154,7 @@ impl App {
         }
         grant_app_containers(&paths.dir);
         let system = match merge::load_system(&system_dict_path(args)) {
-            Ok(d) => Some(d),
+            Ok(d) => Some(Arc::new(d)),
             Err(e) => {
                 error.get_or_insert(e);
                 None
@@ -932,6 +933,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// 從其他執行緒請主視窗顯示自己（`speech` 為真時開發音設定）。
+/// 符號面板用：系統詞庫。
+pub(crate) fn system_dict() -> Option<Arc<Dict>> {
+    with_app(|a| a.system.clone()).flatten()
+}
+
+/// 符號面板用：先合併學習記錄，再讀最近使用的符號與偏好膚色。
+pub(crate) fn symbol_prefs() -> (Vec<String>, u8) {
+    with_app(|a| {
+        let _ = a.merge(false);
+        let Some(store) = a.store.as_ref() else { return (Vec::new(), 0) };
+        let recent = store.recent_symbol_rows().unwrap_or_default().into_iter().map(|(t, _)| t).collect();
+        let tone = store.symbol_pref(PREF_SKIN_TONE).ok().flatten().unwrap_or(0).min(MAX_SKIN_TONE as u32) as u8;
+        (recent, tone)
+    })
+    .unwrap_or_default()
+}
+
 /// 請主視窗開符號面板（管道執行緒呼叫）。
 pub fn request_panel() {
     post_to_main(WM_PANEL, 0);

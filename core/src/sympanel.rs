@@ -122,21 +122,6 @@ fn build_tabs(dict: &Dict) -> Vec<Tab> {
     tabs
 }
 
-/// 序列裡的膚色：所有膚色修飾字（U+1F3FB–1F3FF）都相同時回傳 1–5；沒有或不一致時回傳 None。
-fn skin_tone_of(s: &str) -> Option<u8> {
-    let mut tone = None;
-    for c in s.chars() {
-        if ('\u{1F3FB}'..='\u{1F3FF}').contains(&c) {
-            let t = (c as u32 - 0x1F3FA) as u8;
-            if tone.is_some_and(|x| x != t) {
-                return None;
-            }
-            tone = Some(t);
-        }
-    }
-    tone
-}
-
 fn symbol_item(text: &str, flags: u32) -> CandidateItem {
     CandidateItem { text: text.to_string(), code: String::new(), kind: CandidateKind::Symbol, freq: flags }
 }
@@ -184,9 +169,8 @@ impl Engine {
         symbol_item(s, f)
     }
 
-    /// 基本形的某個膚色版本：所有膚色修飾字都是這個膚色的第一個變體（雙人 emoji 取兩人同膚色）。
     fn toned(&self, base: &str, tone: u8) -> Option<String> {
-        sym::variants(&self.dict, base).into_iter().map(|(v, _)| v).find(|v| skin_tone_of(v) == Some(tone)).map(str::to_string)
+        sym::toned_variant(&self.dict, base, tone).map(str::to_string)
     }
 
     fn sym_flags(&self, s: &str) -> u32 {
@@ -229,7 +213,7 @@ impl Engine {
             return false;
         }
         // 國旗（兩個區域指示符）：Windows 的 emoji 字型只畫得出兩個字母，視為畫不出來。
-        if s.chars().filter(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(c)).count() >= 2 {
+        if sym::is_flag(s) {
             return false;
         }
         self.renderable(s)
@@ -260,8 +244,9 @@ impl Engine {
         if self.sym.tabs.is_empty() {
             self.sym.tabs = build_tabs(&self.dict);
             for (k, f) in self.dict.text_entries(sym::LIST_ID) {
+                // 同一個符號可能在好幾個分類（例如也在 Unicode 區塊裡），旗標合起來。
                 if let Some(s) = k.get(7..) {
-                    self.sym.flags.insert(s.to_string(), f);
+                    *self.sym.flags.entry(s.to_string()).or_insert(0) |= f;
                 }
             }
             // 變體表的鍵是「基本形 Tab 序號（兩位十六進位）變體」。
@@ -688,7 +673,7 @@ impl Engine {
         self.record(ev);
         let tone = match self.sym.view() {
             View::Variants(base, ..) if base == s => Some(0),
-            _ => skin_tone_of(s),
+            _ => sym::skin_tone_of(s),
         };
         if let Some(t) = tone {
             let ev = self.user.set_skin_tone(t, now);
