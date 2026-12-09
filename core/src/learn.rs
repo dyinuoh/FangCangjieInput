@@ -161,13 +161,41 @@ impl Event {
     }
 }
 
+/// 單字碼表對應的構詞碼表。
+pub fn stem_table(table: TableId) -> Option<TableId> {
+    match table {
+        TableId::Cangjie3 => Some(TableId::Stem3),
+        TableId::Cangjie5 => Some(TableId::Stem5),
+        _ => None,
+    }
+}
+
+/// 可以拿來算詞碼的單字碼：x、z 開頭的難字碼不用（同 cangjie5.dict.yaml 的 exclude_patterns）。
+pub fn word_part_ok(code: &str) -> bool {
+    !code.starts_with('x') && !code.starts_with('z')
+}
+
+/// 一個字算詞碼用的碼：有構詞碼就用構詞碼，否則用單字碼（不含難字碼）。
+pub fn char_word_codes(dict: &Dict, table: TableId, ch: &str) -> Vec<String> {
+    if let Some(st) = stem_table(table) {
+        let stems = dict.codes_of(st, ch);
+        if !stems.is_empty() {
+            return stems;
+        }
+    }
+    let mut v: Vec<String> = dict.codes_of(table, ch).into_iter().filter(|c| word_part_ok(c)).collect();
+    v.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+    v.dedup();
+    v
+}
+
 /// 以各字的碼算出一個詞在某個單字碼表下的詞碼（多碼字取各種組合）：(詞碼表, 碼)。
 /// 倉頡碼表算兩種構詞規則；簡易碼表是連打各字的簡易碼（最長 6 碼，太長的不收）。
 pub fn word_codes_for(dict: &Dict, table: TableId, word: &str) -> Vec<(TableId, String)> {
     let mut combos: Vec<Vec<String>> = vec![Vec::new()];
     for c in word.chars() {
         let mut buf = [0u8; 4];
-        let codes = dict.codes_of(table, c.encode_utf8(&mut buf));
+        let codes = char_word_codes(dict, table, c.encode_utf8(&mut buf));
         if codes.is_empty() {
             return Vec::new();
         }
@@ -468,6 +496,26 @@ mod tests {
         for bad in ["", "x\tp\t3\tsu\t己", "1\tp\t4\tsu\t己", "1\tp\t3\tSU\t己", "1\tp\t3\tsu\tab", "1\tr\t方", "1\tr\t方倉方倉方", "1\tf\t自", "1\tq\tx", "1\tw\t方", "1\tp\t14\tsu\t己", "1\tp\t3\tabcdefg\t己"] {
             assert_eq!(Event::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn user_word_codes_use_stems() {
+        let se = |c: &str, t: &str| SourceEntry { code: c.into(), text: t.into(), freq: 1 };
+        let bytes = write_ext(
+            &[
+                (TableId::Cangjie3, vec![se("wirm", "國"), se("jmso", "家"), se("xwirm", "國")]),
+                (TableId::Stem3, vec![se("w'irm", "國")]),
+            ],
+            &[],
+            0,
+        )
+        .unwrap();
+        let dict = Dict::from_bytes(&bytes).unwrap();
+        let codes = word_codes_for(&dict, TableId::Cangjie3, "國家");
+        assert_eq!(codes, [(TableId::Words3R1, "wwjo".to_string()), (TableId::Words3R2, "wmjmo".to_string())]);
+        // 沒有構詞碼的字用單字碼，x 開頭的難字碼不用。
+        let codes = word_codes_for(&dict, TableId::Cangjie3, "家國");
+        assert_eq!(codes, [(TableId::Words3R1, "joww".to_string()), (TableId::Words3R2, "jowim".to_string())]);
     }
 
     #[test]

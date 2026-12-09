@@ -8,6 +8,9 @@
 | `cangjie3.tsv` 的碼與字 | [ibus-table-chinese](https://github.com/mike-fabian/ibus-table-chinese) `tables/cangjie/cangjie3.txt`（main 分支，commit `c7fcdcb8`，SHA-256 `a42088dd…c46f9a79`）；原出 chinesecj.com（倉頡之友‧馬來西亞），作者 Roy Hiu-yeung Chan | 檔頭聲明「Freely redistributable without restriction」；原檔頭見 `licenses/cangjie3-ibus-header.txt` | 倉頡三代單字碼表 |
 | `cangjie3.tsv` 的頻率欄 | [小麥注音 McBopomofo](https://github.com/openvanilla/McBopomofo) `Source/Data/phrase.occ`（master，commit `34fad820`，SHA-256 `a5854286…16fd3f47`） | MIT，全文見 `licenses/McBopomofo-MIT.txt` | 單字頻率，決定重碼首選 |
 | `words.tsv` | 同上，小麥注音 `phrase.occ` 的多字詞 | MIT，同上 | 詞與詞頻：構詞碼表（由各字倉頡碼算出）、自動挑字的詞頻、聯想詞 |
+| `cangjie5.tsv` 的碼與字 | [rime-cangjie](https://github.com/rime/rime-cangjie) `cangjie5.base.dict.yaml`（commit `fcb3d7dd`，SHA-256 `0b7a8017…97772799`）；單字碼表《五倉世紀》原出 chinesecj.com | 檔頭標「License: GPL」；repo 的 LICENSE 為 LGPL-3.0（全文見 `licenses/rime-cangjie-LGPL-3.0.txt`），原檔頭見 `licenses/cangjie5-rime-header.txt` | 倉頡五代單字碼表 |
+| `cangjie5.tsv` 的頻率欄 | 小麥注音 `phrase.occ`，同上 | MIT，同上 | 單字頻率 |
+| `cangjie5-stem.tsv` | rime-cangjie `cangjie5.stem.dict.yaml`（commit `fcb3d7dd`，SHA-256 `a1520835…bbd49b8a`）；惜緣製作、佛振修訂的倉頡五代構詞碼表 | 同上 | 構詞碼表：算詞碼時取代單字碼 |
 
 ## 產生方式
 
@@ -38,7 +41,15 @@ cargo run --release -p dictc -- import-words --freq phrase.occ -o data/words.tsv
 
 以上授權皆與 GPL-3.0 相容；發佈安裝程式時一併附上各自的授權文字（M4 安裝程式處理）。
 
-## 之後要加入的資料（見 docs/design/選詞系統設計-v0.1.md）
+## 倉頡五代與構詞碼表的產生方式
 
-- 倉頡五代碼表：rime-cangjie（資料檔標 GPL、repo 為 LGPL-3.0），加入前核對並記錄於此。
-- 倉頡五代詞幹表 cangjie5.stem：同上。
+```powershell
+cargo run --release -p dictc -- import-rime cangjie5.base.dict.yaml --freq phrase.occ -o data/cangjie5.tsv
+cargo run --release -p dictc -- import-rime-stem cangjie5.stem.dict.yaml -o data/cangjie5-stem.tsv
+```
+
+- `cangjie5.tsv`：23,936 筆（含 x 開頭的難字碼），其中 8,278 筆有頻率。
+- `cangjie5-stem.tsv`：855 字中收 854 字；「夙」的構詞碼 `hn'mn'i` 超過詞庫碼欄的 6 碼上限，未收（算詞碼時改用單字碼）。
+- 構詞碼表依五代碼編成；三代碼表只對三代碼與五代碼相同的字套用（607 字）。
+- rime-cangjie 的 `cangjie5.extended`（擴充字）未收。
+- 原始 yaml 不放進版本庫（`.gitignore` 的 `data/rime-cangjie/`），需要重新產生時從上列 commit 下載。

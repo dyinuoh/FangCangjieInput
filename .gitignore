@@ -5,3 +5,4 @@
 *.user
 .vs/
 *.aps
+/data/rime-cangjie/

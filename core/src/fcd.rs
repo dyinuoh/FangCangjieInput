@@ -86,6 +86,11 @@ pub enum TableId {
     QuickWords3 = 20,
     /// 簡易詞碼（連打各字的五代簡易碼）。
     QuickWords5 = 21,
+    /// 構詞碼表（三代）：rime-cangjie cangjie5.stem 中三代碼與五代碼相同的字。
+    /// 碼是算詞碼時取代單字碼的構詞碼，可含 '（RIME 的 tail_anchor，標出取尾碼的位置）。
+    Stem3 = 22,
+    /// 構詞碼表（五代）：rime-cangjie cangjie5.stem。
+    Stem5 = 23,
     /// 使用者快照：三代各碼的上次選擇。
     LastChoice3 = 48,
     /// 使用者快照：五代各碼的上次選擇。
@@ -97,6 +102,11 @@ pub enum TableId {
 }
 
 impl TableId {
+    /// 構詞碼表的碼可以含 '。
+    pub fn is_stem(self) -> bool {
+        matches!(self, TableId::Stem3 | TableId::Stem5)
+    }
+
     pub fn from_u32(v: u32) -> Option<Self> {
         match v {
             1 => Some(TableId::Cangjie3),
@@ -109,6 +119,8 @@ impl TableId {
             19 => Some(TableId::Words5R2),
             20 => Some(TableId::QuickWords3),
             21 => Some(TableId::QuickWords5),
+            22 => Some(TableId::Stem3),
+            23 => Some(TableId::Stem5),
             48 => Some(TableId::LastChoice3),
             49 => Some(TableId::LastChoice5),
             50 => Some(TableId::LastChoiceQ3),
@@ -262,9 +274,18 @@ fn wildcard_match(p: &[u8], s: &[u8]) -> bool {
     pi == p.len()
 }
 
+/// 碼的字元：a–z；構詞碼表另可有 '。
+fn code_byte_ok(c: u8, stem: bool) -> bool {
+    c.is_ascii_lowercase() || (stem && c == b'\'')
+}
+
 fn code_key(code: &str) -> Option<[u8; MAX_CODE_LEN]> {
+    code_key_in(code, false)
+}
+
+fn code_key_in(code: &str, stem: bool) -> Option<[u8; MAX_CODE_LEN]> {
     let b = code.as_bytes();
-    if b.is_empty() || b.len() > MAX_CODE_LEN || !b.iter().all(|c| c.is_ascii_lowercase()) {
+    if b.is_empty() || b.len() > MAX_CODE_LEN || !b.iter().all(|&c| code_byte_ok(c, stem)) {
         return None;
     }
     let mut k = [0u8; MAX_CODE_LEN];
@@ -392,7 +413,7 @@ impl Dict {
                 let code = &data[e..e + MAX_CODE_LEN];
                 let n = code_len(code);
                 if n == 0
-                    || !code[..n].iter().all(|c| c.is_ascii_lowercase())
+                    || !code[..n].iter().all(|&c| code_byte_ok(c, id.is_stem()))
                     || !code[n..].iter().all(|&c| c == 0)
                 {
                     return Err(FcdError::BadCode);
@@ -732,7 +753,7 @@ pub fn write_ext(
 
         let mut items: Vec<&SourceEntry> = src.iter().collect();
         for e in &items {
-            if code_key(&e.code).is_none() {
+            if code_key_in(&e.code, id.is_stem()).is_none() {
                 return Err(FcdError::BadCode);
             }
             if e.text.is_empty() || e.text.len() > u8::MAX as usize {
@@ -758,7 +779,7 @@ pub fn write_ext(
                     o
                 }
             };
-            let key = code_key(&e.code).ok_or(FcdError::BadCode)?;
+            let key = code_key_in(&e.code, id.is_stem()).ok_or(FcdError::BadCode)?;
             entry_bytes.extend_from_slice(&key);
             entry_bytes.push(e.text.len() as u8);
             entry_bytes.push(0);

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::fcd::{Dict, SourceEntry, TableId};
-use crate::learn::{codes_from_parts, quick_code};
+use crate::learn::{codes_from_parts, quick_code, stem_table, word_part_ok};
 
 /// 一個字最多取幾個碼參與算詞碼（碼短的先）。
 const MAX_CODES_PER_CHAR: usize = 2;
@@ -33,11 +33,11 @@ pub struct CharCodes {
 }
 
 impl CharCodes {
-    /// 由 (碼, 字) 建立；只收單字。
+    /// 由 (碼, 字) 建立；只收單字，x、z 開頭的難字碼不收。
     pub fn new<'a>(table: TableId, entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for (code, text) in entries {
-            if text.chars().count() == 1 {
+            if text.chars().count() == 1 && word_part_ok(code) {
                 map.entry(text.to_string()).or_default().push(code.to_string());
             }
         }
@@ -53,9 +53,29 @@ impl CharCodes {
         Self::new(table, chars.iter().map(|e| (e.code.as_str(), e.text.as_str())))
     }
 
+    /// 由詞庫建立，並套用詞庫裡的構詞碼表。
     pub fn from_dict(dict: &Dict, table: TableId) -> Self {
         let entries: Vec<(String, String)> = dict.entries(table).into_iter().map(|(c, t, _)| (c, t.to_string())).collect();
-        Self::new(table, entries.iter().map(|(c, t)| (c.as_str(), t.as_str())))
+        let mut cc = Self::new(table, entries.iter().map(|(c, t)| (c.as_str(), t.as_str())));
+        if let Some(st) = stem_table(table) {
+            let stems: Vec<(String, String)> = dict.entries(st).into_iter().map(|(c, t, _)| (c, t.to_string())).collect();
+            cc.set_stems(stems.iter().map(|(c, t)| (c.as_str(), t.as_str())));
+        }
+        cc
+    }
+
+    /// 構詞碼 (構詞碼, 字)：有構詞碼的字，算詞碼時只用構詞碼。
+    pub fn set_stems<'a>(&mut self, stems: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let mut by_char: HashMap<String, Vec<String>> = HashMap::new();
+        for (stem, text) in stems {
+            by_char.entry(text.to_string()).or_default().push(stem.to_string());
+        }
+        for (ch, mut v) in by_char {
+            v.sort();
+            v.dedup();
+            v.truncate(MAX_CODES_PER_CHAR);
+            self.map.insert(ch, v);
+        }
     }
 
     pub fn table(&self) -> TableId {
@@ -135,6 +155,19 @@ mod tests {
         // 7 碼以上不收。
         assert_eq!(cc.word_codes("我們我們").unwrap(), []);
         assert!(cc.word_codes("中x").is_none());
+    }
+
+    #[test]
+    fn stems_replace_char_codes_and_hard_codes_are_skipped() {
+        let mut cc = CharCodes::from_entries(
+            TableId::Cangjie5,
+            &[se("wirm", "國", 9), se("yk", "文", 7), se("xyk", "文", 1), se("xab", "難", 1)],
+        );
+        cc.set_stems([("w'irm", "國")]);
+        let codes = cc.word_codes("文國").unwrap();
+        assert_eq!(codes, [(TableId::Words5R1, "ykww".to_string()), (TableId::Words5R2, "ykwim".to_string())]);
+        // 只有難字碼的字算不出詞碼。
+        assert!(cc.word_codes("文難").is_none());
     }
 
     #[test]

@@ -5,11 +5,16 @@
 //! dictc import-ibus <ibus 碼表.txt> [--freq phrase.occ] -o data/cangjie3.tsv
 //!     把 ibus-table 格式的倉頡碼表轉成 `碼<Tab>字<Tab>頻率`；
 //!     頻率取自小麥注音 phrase.occ 的單字次數，查不到為 0。
+//! dictc import-rime <cangjie5.base.dict.yaml> [--freq phrase.occ] -o data/cangjie5.tsv
+//!     把 RIME 碼表（text<Tab>code）轉成 `碼<Tab>字<Tab>頻率`。
+//! dictc import-rime-stem <cangjie5.stem.dict.yaml> -o data/cangjie5-stem.tsv
+//!     把 RIME 構詞碼表（text<Tab>code<Tab>stem）轉成 `構詞碼<Tab>字<Tab>五代碼`。
 //! dictc import-words --freq phrase.occ -o data/words.tsv
 //!     從小麥注音 phrase.occ 取出兩字以上、全為漢字且次數大於 0 的詞，寫成 `詞<Tab>頻率`。
-//! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--words data/words.tsv] -o system.fcd
-//!     把碼表與詞表編成 system.fcd：單字碼表、依兩種構詞規則算出的詞碼表、字詞頻率表。
-//! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5]
+//! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--stem data/cangjie5-stem.tsv]
+//!             [--words data/words.tsv] -o system.fcd
+//!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表。
+//! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
 //! dictc type <system.fcd> "<碼> <碼> …"
 //!     模擬在組字區逐段打碼、按空白，印出組字區與聯想詞，檢查自動挑字用。
@@ -28,9 +33,11 @@ type Result<T> = std::result::Result<T, String>;
 
 fn usage() -> String {
     "用法：\n  dictc import-ibus <ibus 碼表.txt> [--freq phrase.occ] -o <輸出.tsv>\n  \
+     dictc import-rime <cangjie5.base.dict.yaml> [--freq phrase.occ] -o <輸出.tsv>\n  \
+     dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--words <words.tsv>] -o <system.fcd>\n  \
-     dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5]
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] -o <system.fcd>\n  \
+     dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
        dictc type <system.fcd> \"<碼> <碼> …\""
         .to_string()
 }
@@ -125,6 +132,113 @@ fn import_ibus(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+/// RIME 碼表檔（*.dict.yaml）`...` 之後的條目，每行以 Tab 分欄；# 開頭與空行略過。
+fn parse_rime(text: &str) -> Vec<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut body = false;
+    for line in text.lines() {
+        let t = line.trim_end_matches('\r');
+        if !body {
+            body = t == "...";
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        out.push(t.split('\t').collect());
+    }
+    out
+}
+
+/// 一個字（不含組合字元等多碼點字串）。
+fn single_char(s: &str) -> bool {
+    s.chars().count() == 1
+}
+
+fn import_rime(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
+    let src = pos.first().ok_or_else(usage)?;
+    let out = opts.get("o").ok_or_else(usage)?;
+    let freq = match opts.get("freq") {
+        Some(p) => read_freq(p)?,
+        None => HashMap::new(),
+    };
+    let text = read_text(src)?;
+    let rows = parse_rime(&text);
+    let mut s = String::new();
+    s.push_str("# 方倉輸入法碼表：碼<Tab>字<Tab>頻率\n");
+    s.push_str("# 由 tools/dictc import-rime 產生，來源與授權見 data/LICENSES.md\n");
+    let (mut n, mut with_freq, mut skipped) = (0usize, 0usize, 0usize);
+    for f in &rows {
+        match f.as_slice() {
+            [ch, code, ..] if single_char(ch) && is_code(code) => {
+                let fr = freq.get(*ch).copied().unwrap_or(0);
+                if fr > 0 {
+                    with_freq += 1;
+                }
+                s.push_str(&format!("{code}\t{ch}\t{fr}\n"));
+                n += 1;
+            }
+            _ => skipped += 1,
+        }
+    }
+    if n == 0 {
+        return Err(format!("{src} 中沒有找到任何碼表條目"));
+    }
+    fs::write(out, s).map_err(|e| format!("寫入 {out} 失敗：{e}"))?;
+    eprintln!("已寫入 {out}：{n} 筆，其中 {with_freq} 筆有頻率；略過 {skipped} 行");
+    Ok(())
+}
+
+/// 構詞碼：a–z 與 '，不以 ' 開頭，最長 MAX_CODE_LEN。
+fn is_stem(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= fcd::MAX_CODE_LEN
+        && !s.starts_with('\'')
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'')
+}
+
+fn import_rime_stem(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
+    let src = pos.first().ok_or_else(usage)?;
+    let out = opts.get("o").ok_or_else(usage)?;
+    let text = read_text(src)?;
+    let mut s = String::new();
+    s.push_str("# 方倉輸入法構詞碼表：構詞碼<Tab>字<Tab>五代碼\n");
+    s.push_str("# 由 tools/dictc import-rime-stem 產生，來源與授權見 data/LICENSES.md\n");
+    let mut n = 0usize;
+    for f in parse_rime(&text) {
+        match f.as_slice() {
+            [ch, code, stem, ..] if single_char(ch) && is_code(code) && is_stem(stem) => {
+                s.push_str(&format!("{stem}\t{ch}\t{code}\n"));
+                n += 1;
+            }
+            [ch, code, stem, ..] => eprintln!("略過：{ch}\t{code}\t{stem}（構詞碼超過 {} 碼或格式不符）", fcd::MAX_CODE_LEN),
+            _ => {}
+        }
+    }
+    fs::write(out, s).map_err(|e| format!("寫入 {out} 失敗：{e}"))?;
+    eprintln!("已寫入 {out}：{n} 筆");
+    Ok(())
+}
+
+/// 讀 `構詞碼<Tab>字<Tab>五代碼` 檔。
+fn read_stems(path: &str) -> Result<Vec<(String, String, String)>> {
+    let mut v = Vec::new();
+    for (i, line) in read_text(path)?.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.as_slice() {
+            [stem, ch, code] if is_stem(stem) && single_char(ch) && is_code(code) => {
+                v.push((stem.to_string(), ch.to_string(), code.to_string()))
+            }
+            _ => return Err(format!("{path} 第 {} 行格式錯誤：{line}", i + 1)),
+        }
+    }
+    Ok(v)
+}
+
 /// CJK 統一漢字（含擴充 A–F 與相容字）。
 fn is_han(c: char) -> bool {
     matches!(c as u32,
@@ -206,18 +320,34 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         Some(p) => read_words(p)?,
         None => Vec::new(),
     };
+    let stems = match opts.get("stem") {
+        Some(p) => read_stems(p)?,
+        None => Vec::new(),
+    };
     let mut tables = Vec::new();
     let mut lexicon: Vec<(String, u32)> = Vec::new();
     for (name, id) in [("cangjie3", TableId::Cangjie3), ("cangjie5", TableId::Cangjie5)] {
         let Some(p) = opts.get(name) else { continue };
         let chars = read_tsv(p)?;
+        // 構詞碼表是依五代碼編的：三代只套用三五代碼相同的字。
+        let stem_entries: Vec<SourceEntry> = stems
+            .iter()
+            .filter(|(_, ch, code)| {
+                id == TableId::Cangjie5 || chars.iter().any(|e| e.text == *ch && e.code == *code)
+            })
+            .map(|(stem, ch, _)| SourceEntry { code: stem.clone(), text: ch.clone(), freq: 0 })
+            .collect();
         // 簡易（速成）：首碼加尾碼。
         let quick = quick_chars(&chars);
         // 同一個字在兩套碼表都有時，寫入時只留頻率最高的一筆。
         lexicon.extend(chars.iter().map(|e| (e.text.clone(), e.freq)));
         if !words.is_empty() {
             for (table, src) in [(id, &chars), (quick_table(id), &quick)] {
-                let (wt, skipped) = CharCodes::from_entries(table, src).word_tables(&words);
+                let mut cc = CharCodes::from_entries(table, src);
+                if table == id {
+                    cc.set_stems(stem_entries.iter().map(|e| (e.code.as_str(), e.text.as_str())));
+                }
+                let (wt, skipped) = cc.word_tables(&words);
                 if skipped > 0 && table == id {
                     eprintln!("{name}：{skipped} 個詞有字查不到碼，略過");
                 }
@@ -226,6 +356,10 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         }
         tables.push((quick_table(id), quick));
         tables.push((id, chars));
+        if !stem_entries.is_empty() {
+            let st = if id == TableId::Cangjie5 { TableId::Stem5 } else { TableId::Stem3 };
+            tables.push((st, stem_entries));
+        }
     }
     if tables.is_empty() {
         return Err(usage());
@@ -261,6 +395,14 @@ fn lookup(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
         Some("q5") => TableId::Quick5,
         Some("qw") => TableId::QuickWords3,
         Some("qw5") => TableId::QuickWords5,
+        Some("s3") | Some("s5") => {
+            // 構詞碼表：以字查構詞碼。
+            let st = if opts.get("table").map(String::as_str) == Some("s3") { TableId::Stem3 } else { TableId::Stem5 };
+            for c in dict.codes_of(st, code) {
+                println!("{c}");
+            }
+            return Ok(());
+        }
         Some(t) => return Err(format!("未知的碼表 {t}")),
     };
     let cands = dict.lookup(table, code);
@@ -303,6 +445,8 @@ fn main() -> ExitCode {
     let result = match args.split_first() {
         Some((cmd, rest)) => parse_args(rest).and_then(|(pos, opts)| match cmd.as_str() {
             "import-ibus" => import_ibus(&pos, &opts),
+            "import-rime" => import_rime(&pos, &opts),
+            "import-rime-stem" => import_rime_stem(&pos, &opts),
             "import-words" => import_words(&opts),
             "build" => build(&opts),
             "lookup" => lookup(&pos, &opts),
@@ -355,6 +499,15 @@ mod tests {
         assert_eq!(codes(&r1), [("hion".into(), "我們".into()), ("mubw".into(), "電腦".into())]);
         assert_eq!(codes(&r2), [("hioan".into(), "我們".into()), ("mubvw".into(), "電腦".into())]);
         assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn parses_rime_body_only() {
+        let t = "# x\n---\nname: a\ncolumns:\n  - text\n...\n\n日\ta\n# c\n周\tbgr\tb'gr\n";
+        assert_eq!(parse_rime(t), [vec!["日", "a"], vec!["周", "bgr", "b'gr"]]);
+        assert!(is_stem("b'gr"));
+        assert!(!is_stem("'gr"));
+        assert!(!is_stem("hn'mn'i"));
     }
 
     #[test]
