@@ -12,6 +12,7 @@ pub mod learn;
 pub mod ffi;
 pub mod punct;
 pub mod radicals;
+pub mod symbols;
 pub mod wordcode;
 
 pub use engine::{CandidateItem, Engine, Key, KeyInput, Mode};

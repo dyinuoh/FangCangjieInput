@@ -65,3 +65,21 @@ cargo run --release -p dictc -- import-zhuyin BPMFBase.txt --h1 heterophony1.lis
 - 26,492 筆讀音、21,744 字。常用程度 = 多音字排序（heterophony 檔的先後）為主，再以含該讀音的詞在 phrase.occ 中的次數為輔。
 - 唸注音時每字最多唸三個讀音，依常用程度排序。
 - 原始檔不放進版本庫（`.gitignore` 的 `data/mcbopomofo/`），需要重新產生時從上列 commit 下載。
+
+## 符號表資料
+
+`symbols.tsv` 由 `dictc import-symbols` 從下列資料產生，原始檔不放進版本庫（`.gitignore` 的 `data/unicode/`、`data/cldr/`）。
+
+| 來源 | 檔案（SHA-256 前後 8 碼） | 授權 | 用途 |
+| --- | --- | --- | --- |
+| [Unicode 18.0.0](https://www.unicode.org/Public/18.0.0/) 字元資料庫 | `ucd/UnicodeData.txt`（`0736451d…9ea08950`）、`ucd/Blocks.txt`（`a58f8d32…aabfd553`）、`ucd/DerivedAge.txt`（`58b04334…74f8dbac`） | Unicode License v3，全文見 `licenses/Unicode-3.0.txt` | 字元類別、區塊、英文名稱、相容分解（推出「圓圈1」「全形逗號」等中文名稱） |
+| Unicode Emoji 18.0 | `emoji/emoji-test.txt`（`8f3735cd…c57ab21a`） | 同上 | emoji 分組與排序、完整限定序列、膚色與方向變體 |
+| [CLDR 49](https://github.com/unicode-org/cldr/tree/release-49) | `common/annotations/zh_Hant.xml`（`af3512df…55e7cda7`）、`common/annotationsDerived/zh_Hant.xml`（`b8864433…48b0d3e5`）、`common/annotations/en.xml`（`14d0e9bb…e07fb155`）、`common/annotationsDerived/en.xml`（`a4a6c1a4…0ecf622e`） | 同上 | emoji 與符號的中英文名稱與搜尋關鍵字 |
+| 方倉自編 | `symbols/categories.txt`、`symbols/blocks-zh.tsv`、`symbols/names-zh.tsv` | GPL-3.0-or-later | 精選分類與排序、區塊中文名稱、CLDR 沒有的常用符號中文名稱 |
+
+```powershell
+cargo run --release -p dictc -- import-symbols --unicode data/unicode --cldr data/cldr --categories data/symbols/categories.txt --blocks-zh data/symbols/blocks-zh.tsv --names-zh data/symbols/names-zh.tsv -o data/symbols.tsv
+```
+
+- 「所有符號」收一般類別為符號（S*）、標點（P*）與數字符號（No、Nl）的單一字元，共 11,097 個、223 個區塊；emoji 另收 3,966 個完整限定序列中的基本形，膚色與方向變體 1,818 個收在變體表。
+- 系統字型畫不出來的符號由輸入法在執行時過濾，資料本身不刪。

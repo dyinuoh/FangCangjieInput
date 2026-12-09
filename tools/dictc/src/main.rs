@@ -15,8 +15,11 @@
 //!             [--mappings BPMFMappings.txt --freq phrase.occ] -o data/zhuyin.tsv
 //!     從小麥注音的單字讀音表取出漢字的注音，寫成 `字<Tab>注音<Tab>常用程度`；
 //!     多音字依 heterophony1～3（第一～三常用讀音）排名，同名次再比該讀音在詞裡出現的次數。
+//! dictc import-symbols --unicode data/unicode --cldr data/cldr --categories data/symbols/categories.txt
+//!             --blocks-zh data/symbols/blocks-zh.tsv -o data/symbols.tsv
+//!     從 Unicode、CLDR 與自編分類表產生符號表資料（見 symbols.rs）。
 //! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--stem data/cangjie5-stem.tsv]
-//!             [--words data/words.tsv] [--zhuyin data/zhuyin.tsv] -o system.fcd
+//!             [--words data/words.tsv] [--zhuyin data/zhuyin.tsv] [--symbols data/symbols.tsv] -o system.fcd
 //!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表、注音表。
 //! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
@@ -33,15 +36,18 @@ use fangcang_core::derive::{quick_chars, CharCodes};
 use fangcang_core::learn::quick_table;
 use fangcang_core::Dict;
 
-type Result<T> = std::result::Result<T, String>;
+mod symbols;
 
-fn usage() -> String {
+pub(crate) type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn usage() -> String {
     "用法：\n  dictc import-ibus <ibus 碼表.txt> [--freq phrase.occ] -o <輸出.tsv>\n  \
      dictc import-rime <cangjie5.base.dict.yaml> [--freq phrase.occ] -o <輸出.tsv>\n  \
      dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
      dictc import-zhuyin <BPMFBase.txt> [--h1 heterophony1.list] [--h2 …] [--h3 …] [--mappings BPMFMappings.txt --freq phrase.occ] -o <zhuyin.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] -o <system.fcd>\n  \
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] -o <system.fcd>\n  \
+     dictc import-symbols --unicode <資料夾> --cldr <資料夾> --categories <categories.txt> [--blocks-zh <blocks-zh.tsv>] -o <symbols.tsv>\n  \
      dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
        dictc type <system.fcd> \"<碼> <碼> …\""
         .to_string()
@@ -63,7 +69,7 @@ fn parse_args(args: &[String]) -> Result<(Vec<String>, HashMap<String, String>)>
     Ok((pos, opts))
 }
 
-fn read_text(path: &str) -> Result<String> {
+pub(crate) fn read_text(path: &str) -> Result<String> {
     let bytes = fs::read(path).map_err(|e| format!("讀取 {path} 失敗：{e}"))?;
     let s = String::from_utf8(bytes).map_err(|_| format!("{path} 不是 UTF-8"))?;
     Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
@@ -494,7 +500,10 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         None => Vec::new(),
     };
     let zhuyin_len = zhuyin.len();
-    let texts = vec![(fcd::LEXICON_ID, lexicon), (fcd::ZHUYIN_ID, zhuyin)];
+    let mut texts = vec![(fcd::LEXICON_ID, lexicon), (fcd::ZHUYIN_ID, zhuyin)];
+    if let Some(p) = opts.get("symbols") {
+        texts.extend(symbols::read_tsv(p)?);
+    }
     let bytes = fcd::write_ext(&tables, &texts, 0).map_err(|e| format!("編譯失敗：{e}"))?;
     // 寫出前先用讀取端驗證一次。
     let dict = Dict::from_bytes(&bytes).map_err(|e| format!("編譯結果驗證失敗：{e}"))?;
@@ -505,6 +514,17 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
     eprintln!("字詞頻率表：{} 筆", dict.lexicon_len());
     if zhuyin_len > 0 {
         eprintln!("注音表：{} 筆", dict.text_entries(fcd::ZHUYIN_ID).len());
+    }
+    if opts.contains_key("symbols") {
+        use fangcang_core::symbols as sym;
+        eprintln!(
+            "符號表：分類 {}、清單 {}、中文名 {}、英文名 {}、變體 {}",
+            dict.text_entries(sym::CAT_ID).len(),
+            dict.text_entries(sym::LIST_ID).len(),
+            dict.text_entries(sym::ZH_ID).len(),
+            dict.text_entries(sym::EN_ID).len(),
+            dict.text_entries(sym::VAR_ID).len()
+        );
     }
     eprintln!("已寫入 {out}（{} bytes）", bytes.len());
     Ok(())
@@ -584,6 +604,7 @@ fn main() -> ExitCode {
             "import-rime-stem" => import_rime_stem(&pos, &opts),
             "import-words" => import_words(&opts),
             "import-zhuyin" => import_zhuyin(&pos, &opts),
+            "import-symbols" => symbols::import(&opts),
             "build" => build(&opts),
             "lookup" => lookup(&pos, &opts),
             "type" => simulate(&pos),

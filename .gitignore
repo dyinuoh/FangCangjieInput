@@ -7,3 +7,5 @@
 *.aps
 /data/rime-cangjie/
 /data/mcbopomofo/
+/data/unicode/
+/data/cldr/

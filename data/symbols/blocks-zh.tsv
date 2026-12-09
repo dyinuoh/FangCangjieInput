@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Unicode 區塊名稱的中文譯名（方倉自編）。只列含有符號、標點或數字符號的區塊。
+# 格式：英文區塊名稱<Tab>中文名稱
+Basic Latin	基本拉丁字母（ASCII）
+Latin-1 Supplement	拉丁字母補充-1
+Spacing Modifier Letters	間距修飾字母
+Greek and Coptic	希臘與科普特字母
+Cyrillic	西里爾字母
+Armenian	亞美尼亞文
+Hebrew	希伯來文
+Arabic	阿拉伯文
+Syriac	敘利亞文
+NKo	西非書面文字（N'Ko）
+Samaritan	撒瑪利亞文
+Mandaic	曼達文
+Arabic Extended-B	阿拉伯文擴充-B
+Devanagari	天城文
+Bengali	孟加拉文
+Gurmukhi	古魯穆奇文
+Gujarati	古吉拉特文
+Oriya	奧里亞文
+Tamil	泰米爾文
+Telugu	泰盧固文
+Kannada	卡納達文
+Malayalam	馬拉雅拉姆文
+Sinhala	僧伽羅文
+Thai	泰文
+Tibetan	藏文
+Myanmar	緬甸文
+Georgian	喬治亞文
+Ethiopic	衣索比亞文
+Ethiopic Supplement	衣索比亞文補充
+Unified Canadian Aboriginal Syllabics	加拿大原住民音節文字
+Ogham	歐甘文
+Runic	盧恩字母
+Hanunoo	哈努諾文
+Khmer	高棉文
+Mongolian	蒙古文
+Limbu	林布文
+New Tai Lue	新傣仂文
+Khmer Symbols	高棉文符號
+Buginese	布吉文
+Tai Tham	老傣文
+Balinese	峇里文
+Batak	巴塔克文
+Lepcha	絨巴文
+Ol Chiki	桑塔利文
+Sundanese Supplement	巽他文補充
+Vedic Extensions	吠陀擴充
+Greek Extended	希臘字母擴充
+General Punctuation	一般標點
+Superscripts and Subscripts	上標與下標
+Currency Symbols	貨幣符號
+Letterlike Symbols	類字母符號
+Number Forms	數字形式
+Arrows	箭頭
+Mathematical Operators	數學運算子
+Miscellaneous Technical	雜項技術符號
+Control Pictures	控制字元圖示
+Optical Character Recognition	光學字元辨識
+Enclosed Alphanumerics	圍繞英數字
+Box Drawing	框線
+Block Elements	方塊元素
+Geometric Shapes	幾何圖形
+Miscellaneous Symbols	雜項符號
+Dingbats	裝飾符號
+Miscellaneous Mathematical Symbols-A	雜項數學符號-A
+Supplemental Arrows-A	補充箭頭-A
+Braille Patterns	點字
+Supplemental Arrows-B	補充箭頭-B
+Miscellaneous Mathematical Symbols-B	雜項數學符號-B
+Supplemental Mathematical Operators	補充數學運算子
+Miscellaneous Symbols and Arrows	雜項符號與箭頭
+Coptic	科普特文
+Tifinagh	提非納文
+Supplemental Punctuation	補充標點
+CJK Radicals Supplement	中日韓部首補充
+Kangxi Radicals	康熙部首
+Ideographic Description Characters	漢字結構描述字元
+CJK Symbols and Punctuation	中日韓符號與標點
+Hiragana	平假名
+Katakana	片假名
+Kanbun	漢文訓讀符號
+CJK Strokes	中日韓筆畫
+Enclosed CJK Letters and Months	圍繞中日韓字母及月份
+CJK Compatibility	中日韓相容字元（單位）
+Yijing Hexagram Symbols	易經六十四卦
+Yi Radicals	彝文部首
+Lisu	傈僳文
+Vai	瓦伊文
+Cyrillic Extended-B	西里爾字母擴充-B
+Bamum	巴姆穆文
+Modifier Tone Letters	聲調修飾字母
+Latin Extended-D	拉丁字母擴充-D
+Syloti Nagri	錫爾赫特文
+Common Indic Number Forms	印度通用數字形式
+Phags-pa	八思巴文
+Saurashtra	索拉什特拉文
+Devanagari Extended	天城文擴充
+Kayah Li	克耶文
+Rejang	勒姜文
+Javanese	爪哇文
+Cham	占文
+Myanmar Extended-A	緬甸文擴充-A
+Tai Viet	傣越文
+Meetei Mayek Extensions	曼尼普爾文擴充
+Latin Extended-E	拉丁字母擴充-E
+Meetei Mayek	曼尼普爾文
+Alphabetic Presentation Forms	字母表現形式
+Arabic Presentation Forms-A	阿拉伯文表現形式-A
+Vertical Forms	直排標點
+CJK Compatibility Forms	中日韓相容形式
+Small Form Variants	小寫變體標點
+Halfwidth and Fullwidth Forms	半形與全形字元
+Specials	特殊字元
+Aegean Numbers	愛琴數字
+Ancient Greek Numbers	古希臘數字
+Ancient Symbols	古代符號
+Phaistos Disc	費斯托斯圓盤
+Coptic Epact Numbers	科普特閏餘數字
+Old Italic	古義大利字母
+Gothic	哥德字母
+Ugaritic	烏加里特文
+Old Persian	古波斯文
+Caucasian Albanian	高加索阿爾巴尼亞文
+Imperial Aramaic	帝國亞蘭文
+Palmyrene	帕爾米拉文
+Nabataean	納巴泰文
+Hatran	哈特拉文
+Phoenician	腓尼基文
+Lydian	呂底亞文
+Meroitic Cursive	麥羅埃草書
+Kharoshthi	佉盧文
+Old South Arabian	古南阿拉伯文
+Old North Arabian	古北阿拉伯文
+Manichaean	摩尼文
+Avestan	阿維斯陀文
+Inscriptional Parthian	碑刻帕提亞文
+Inscriptional Pahlavi	碑刻巴列維文
+Psalter Pahlavi	詩篇巴列維文
+Old Hungarian	古匈牙利文
+Garay	加萊文
+Rumi Numeral Symbols	魯米數字符號
+Yezidi	雅茲迪文
+Arabic Extended-C	阿拉伯文擴充-C
+Old Sogdian	古粟特文
+Sogdian	粟特文
+Old Uyghur	古回鶻文
+Chorasmian	花剌子模文
+Brahmi	婆羅米文
+Kaithi	凱提文
+Chakma	查克馬文
+Mahajani	馬哈佳尼文
+Sharada	夏拉達文
+Sinhala Archaic Numbers	僧伽羅古數字
+Khojki	和卓文
+Multani	穆爾塔尼文
+Tulu-Tigalari	圖盧-蒂加拉里文
+Newa	尼瓦爾文
+Tirhuta	提爾胡塔文
+Siddham	悉曇文
+Modi	莫迪文
+Mongolian Supplement	蒙古文補充
+Takri	塔克里文
+Ahom	阿洪姆文
+Dogra	多格拉文
+Warang Citi	瓦蘭齊地文
+Dives Akuru	迪維斯阿庫魯文
+Nandinagari	南迪城文
+Zanabazar Square	札那巴札爾方形字
+Soyombo	索永布文
+Devanagari Extended-A	天城文擴充-A
+Sunuwar	蘇努瓦爾文
+Bhaiksuki	拜克舒基文
+Marchen	瑪欽文
+Makasar	望加錫文
+Kawi	卡威文
+Tamil Supplement	泰米爾文補充
+Cuneiform Numbers and Punctuation	楔形文字數字與標點
+Archaic Cuneiform Numerals	古楔形文字數字
+Cypro-Minoan	塞浦路斯-米諾斯文
+Mro	姆羅文
+Bassa Vah	巴薩文
+Pahawh Hmong	救世苗文
+Kirat Rai	基拉特拉伊文
+Medefaidrin	梅德法伊德林文
+Ideographic Symbols and Punctuation	表意符號與標點
+Duployan	杜普洛伊速記
+Symbols for Legacy Computing Supplement	舊式電腦符號補充
+Miscellaneous Symbols Supplement	雜項符號補充
+Znamenny Musical Notation	茲納緬尼樂譜
+Byzantine Musical Symbols	拜占庭音樂符號
+Musical Symbols	音樂符號
+Ancient Greek Musical Notation	古希臘樂譜
+Musical Symbols Supplement	音樂符號補充
+Kaktovik Numerals	卡克托維克數字
+Mayan Numerals	馬雅數字
+Tai Xuan Jing Symbols	太玄經符號
+Counting Rod Numerals	算籌
+Mathematical Alphanumeric Symbols	數學英數字符號
+Sutton SignWriting	薩頓手語書寫
+Miscellaneous Symbols and Arrows Extended	雜項符號與箭頭擴充
+Nyiakeng Puachue Hmong	創世苗文
+Wancho	萬秋文
+Ol Onal	奧爾奧納爾文
+Mende Kikakui	門德文
+Adlam	阿德拉姆文
+Indic Siyaq Numbers	印度西亞克數字
+Ottoman Siyaq Numbers	鄂圖曼西亞克數字
+Arabic Mathematical Alphabetic Symbols	阿拉伯數學字母符號
+Mahjong Tiles	麻將牌
+Domino Tiles	骨牌
+Playing Cards	撲克牌
+Enclosed Alphanumeric Supplement	圍繞英數字補充
+Enclosed Ideographic Supplement	圍繞表意文字補充
+Miscellaneous Symbols and Pictographs	雜項符號與圖形
+Emoticons	表情符號
+Ornamental Dingbats	裝飾花紋
+Transport and Map Symbols	交通與地圖符號
+Alchemical Symbols	煉金術符號
+Geometric Shapes Extended	幾何圖形擴充
+Supplemental Arrows-C	補充箭頭-C
+Supplemental Symbols and Pictographs	補充符號與圖形
+Chess Symbols	西洋棋符號
+Symbols and Pictographs Extended-A	符號與圖形擴充-A
+Symbols for Legacy Computing	舊式電腦符號
