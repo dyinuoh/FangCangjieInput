@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::fcd::{Dict, TableId, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, MAX_CODE_LEN, RUNS_ID, USAGE_ID};
+use crate::fcd::{
+    Dict, TableId, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, MAX_CODE_LEN, RECENT_SYMBOLS_ID, RUNS_ID, SYMBOL_PREFS_ID, USAGE_ID,
+};
 use crate::wordcode::{word_code, Rule};
 
 /// 學習加成的半衰期：30 天。
@@ -120,12 +122,33 @@ pub enum Event {
     Run { ms: u64, text: String },
     /// 使用者以 Ctrl+Alt+= 手動加的詞：`ms w 詞`。
     Word { ms: u64, text: String },
+    /// 從符號表選了一個符號：`ms s 符號`。
+    Symbol { ms: u64, text: String },
+    /// 換了偏好膚色（0 是預設的黃色，1–5 是由淺到深）：`ms t 膚色`。
+    SkinTone { ms: u64, tone: u8 },
+}
+
+/// 最近使用的符號最多記幾個。
+pub const MAX_RECENT_SYMBOLS: usize = 36;
+/// 符號偏好表（[`SYMBOL_PREFS_ID`]）裡偏好膚色的鍵。
+pub const PREF_SKIN_TONE: &str = "tone";
+/// 膚色只有 0–5。
+pub const MAX_SKIN_TONE: u8 = 5;
+
+/// 可以記成「最近使用」的符號：不是空的、沒有控制字元、不超過 16 個字元（最長的 emoji 序列約 10 個）。
+pub fn symbol_ok(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 16 && !s.chars().any(char::is_control)
 }
 
 impl Event {
     pub fn ms(&self) -> u64 {
         match self {
-            Event::Pick { ms, .. } | Event::Follow { ms, .. } | Event::Run { ms, .. } | Event::Word { ms, .. } => *ms,
+            Event::Pick { ms, .. }
+            | Event::Follow { ms, .. }
+            | Event::Run { ms, .. }
+            | Event::Word { ms, .. }
+            | Event::Symbol { ms, .. }
+            | Event::SkinTone { ms, .. } => *ms,
         }
     }
 
@@ -135,6 +158,8 @@ impl Event {
             Event::Follow { ms, prev, next } => format!("{ms}\tf\t{prev}\t{next}\n"),
             Event::Run { ms, text } => format!("{ms}\tr\t{text}\n"),
             Event::Word { ms, text } => format!("{ms}\tw\t{text}\n"),
+            Event::Symbol { ms, text } => format!("{ms}\ts\t{text}\n"),
+            Event::SkinTone { ms, tone } => format!("{ms}\tt\t{tone}\n"),
         }
     }
 
@@ -155,6 +180,14 @@ impl Event {
                 Event::Run { ms, text: f[2].into() }
             }
             ("w", 3) if word_ok(f[2]) => Event::Word { ms, text: f[2].into() },
+            ("s", 3) if symbol_ok(f[2]) => Event::Symbol { ms, text: f[2].into() },
+            ("t", 3) => {
+                let tone: u8 = f[2].parse().ok()?;
+                if tone > MAX_SKIN_TONE {
+                    return None;
+                }
+                Event::SkinTone { ms, tone }
+            }
             _ => return None,
         };
         Some(ev)
@@ -282,6 +315,10 @@ pub struct UserData {
     word_codes: HashMap<(TableId, String), Vec<String>>,
     /// 只出現過一次的連打字串 → 時間。
     runs: HashMap<String, u64>,
+    /// 這個行程裡用過的符號與時間，新的在前。
+    symbols: Vec<(String, u64)>,
+    /// 這個行程裡換過的偏好膚色與時間。
+    tone: Option<(u8, u64)>,
 }
 
 impl UserData {
@@ -293,6 +330,8 @@ impl UserData {
         self.last.retain(|_, (_, ms)| *ms > cutoff);
         self.follow.retain(|_, (_, ms)| *ms > cutoff);
         self.runs.retain(|_, ms| *ms > cutoff);
+        self.symbols.retain(|(_, ms)| *ms > cutoff);
+        self.tone = self.tone.filter(|(_, ms)| *ms > cutoff);
         let words = &mut self.words;
         words.retain(|_, ms| *ms > cutoff);
         self.word_codes.retain(|_, v| {
@@ -303,6 +342,58 @@ impl UserData {
 
     pub fn snapshot(&self) -> Option<&Arc<Dict>> {
         self.snap.as_ref()
+    }
+
+    /// 最近使用的符號，新的在前：這個行程用過的加上快照裡的（其他程式用過的）。
+    pub fn recent_symbols(&self) -> Vec<String> {
+        let mut all: Vec<(u64, bool, String)> =
+            self.symbols.iter().map(|(s, ms)| (*ms, true, s.clone())).collect();
+        if let Some(snap) = &self.snap {
+            all.extend(snap.text_entries(RECENT_SYMBOLS_ID).into_iter().map(|(s, secs)| (secs as u64 * 1000, false, s.to_string())));
+        }
+        // 時間新的在前；同一時間記憶體裡的優先。
+        all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut out: Vec<String> = Vec::new();
+        for (_, _, s) in all {
+            if !out.contains(&s) {
+                out.push(s);
+                if out.len() >= MAX_RECENT_SYMBOLS {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 用了一個符號：移到最近使用的最前面，回傳要寫進學習記錄的事件。
+    pub fn use_symbol(&mut self, text: &str, now_ms: u64) -> Option<Event> {
+        if !symbol_ok(text) {
+            return None;
+        }
+        self.symbols.retain(|(s, _)| s != text);
+        self.symbols.insert(0, (text.to_string(), now_ms));
+        self.symbols.truncate(MAX_RECENT_SYMBOLS);
+        Some(Event::Symbol { ms: now_ms, text: text.to_string() })
+    }
+
+    /// 偏好膚色（0 是預設的黃色）。
+    pub fn skin_tone(&self) -> u8 {
+        if let Some((t, _)) = self.tone {
+            return t;
+        }
+        self.snap
+            .as_ref()
+            .and_then(|s| s.text_value(SYMBOL_PREFS_ID, PREF_SKIN_TONE))
+            .map_or(0, |v| v.min(MAX_SKIN_TONE as u32) as u8)
+    }
+
+    /// 換偏好膚色；和原本一樣時不產生事件。
+    pub fn set_skin_tone(&mut self, tone: u8, now_ms: u64) -> Option<Event> {
+        if tone > MAX_SKIN_TONE || tone == self.skin_tone() {
+            return None;
+        }
+        self.tone = Some((tone, now_ms));
+        Some(Event::SkinTone { ms: now_ms, tone })
     }
 
     fn snap_secs(&self) -> u64 {
@@ -577,5 +668,45 @@ mod tests {
         let now = t0 + 3600 * 24 * 60 * 1000;
         assert!((u.usage("己", now) - 1.5).abs() < 1e-6);
         assert!(u.follows("自", now).is_empty());
+    }
+
+    #[test]
+    fn symbol_events_roundtrip() {
+        for e in [Event::Symbol { ms: 1, text: "👍🏽".into() }, Event::SkinTone { ms: 2, tone: 3 }] {
+            assert_eq!(Event::parse(&e.to_line()).as_ref(), Some(&e));
+        }
+        for bad in ["1\ts\t", "1\ts\ta\u{7}", "1\tt\t6", "1\tt\tx", "1\ts\t12345678901234567"] {
+            assert_eq!(Event::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn recent_symbols_merge_snapshot_and_memory() {
+        let mut u = UserData::default();
+        let t0 = 1_700_000_000_000u64;
+        assert!(u.use_symbol("○", t0).is_some());
+        u.use_symbol("♥", t0 + 1000);
+        u.use_symbol("○", t0 + 2000);
+        assert_eq!(u.recent_symbols(), ["○", "♥"]);
+        assert_eq!(u.skin_tone(), 0);
+        assert_eq!(u.set_skin_tone(2, t0), Some(Event::SkinTone { ms: t0, tone: 2 }));
+        assert_eq!(u.set_skin_tone(2, t0), None);
+        assert_eq!(u.skin_tone(), 2);
+
+        // 快照（stamp 在 t0+1.5 秒）：其他程式用過 ☃（較新）與 ♥；偏好膚色 4。
+        let stamp = (t0 / 1000 + 1) as u32;
+        let snap = write_ext(
+            &[],
+            &[
+                (RECENT_SYMBOLS_ID, vec![("☃".into(), stamp), ("♥".into(), stamp - 1)]),
+                (SYMBOL_PREFS_ID, vec![(PREF_SKIN_TONE.into(), 4)]),
+            ],
+            stamp,
+        )
+        .unwrap();
+        u.set_snapshot(Some(Arc::new(Dict::from_bytes(&snap).unwrap())));
+        // ○（t0+2s）晚於快照，還留在記憶體；膚色事件早於快照，改用快照的值。
+        assert_eq!(u.recent_symbols(), ["○", "☃", "♥"]);
+        assert_eq!(u.skin_tone(), 4);
     }
 }

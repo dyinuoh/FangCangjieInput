@@ -20,7 +20,6 @@ use crate::radicals;
 use crate::symbols::{self as sym, FLAG_EMOJI, FLAG_VARIANTS, KIND_BLOCK};
 
 /// 最近使用最多記幾個。
-pub const MAX_RECENT: usize = 36;
 /// 搜尋結果最多列幾個。
 const MAX_SEARCH_RESULTS: usize = 450;
 /// 倉頡碼搜尋時，一個碼最多試幾個字。
@@ -86,7 +85,8 @@ pub(crate) struct SymbolState {
     pub tab: usize,
     pub view: Option<View>,
     pub search: Option<Search>,
-    pub recent: Vec<String>,
+    /// 膚色、方向變體 → 基本形（第一次開啟符號表時從詞庫建立）。
+    pub bases: HashMap<String, String>,
     pub render_check: Option<RenderCheck>,
     pub render_cache: HashMap<String, bool>,
     /// 符號 → 旗標（第一次開啟符號表時從詞庫建立）。
@@ -122,6 +122,21 @@ fn build_tabs(dict: &Dict) -> Vec<Tab> {
     tabs
 }
 
+/// 序列裡的膚色：所有膚色修飾字（U+1F3FB–1F3FF）都相同時回傳 1–5；沒有或不一致時回傳 None。
+fn skin_tone_of(s: &str) -> Option<u8> {
+    let mut tone = None;
+    for c in s.chars() {
+        if ('\u{1F3FB}'..='\u{1F3FF}').contains(&c) {
+            let t = (c as u32 - 0x1F3FA) as u8;
+            if tone.is_some_and(|x| x != t) {
+                return None;
+            }
+            tone = Some(t);
+        }
+    }
+    tone
+}
+
 fn symbol_item(text: &str, flags: u32) -> CandidateItem {
     CandidateItem { text: text.to_string(), code: String::new(), kind: CandidateKind::Symbol, freq: flags }
 }
@@ -139,20 +154,39 @@ impl Engine {
         self.sym.emoji_max = None;
     }
 
-    /// 最近使用的符號（新的在前）。
-    pub fn recent_symbols(&self) -> &[String] {
-        &self.sym.recent
+    /// 最近使用的符號（新的在前）：這個程式用過的，加上使用者快照裡其他程式用過的。
+    pub fn recent_symbols(&self) -> Vec<String> {
+        self.user.recent_symbols()
     }
 
-    /// 換上最近使用的符號（例如從使用者詞庫快照載入），新的在前。
-    pub fn set_recent_symbols(&mut self, recent: Vec<String>) {
-        let mut v: Vec<String> = Vec::new();
-        for s in recent {
-            if !s.is_empty() && !v.contains(&s) && v.len() < MAX_RECENT {
-                v.push(s);
+    /// 偏好膚色：0 是預設的黃色，1–5 由淺到深。
+    pub fn skin_tone(&self) -> u8 {
+        self.user.skin_tone()
+    }
+
+    /// 列表裡的一個符號：有膚色變體的 emoji 換成偏好膚色。
+    /// 換過的與本身就是變體的，code 記著基本形，按 → 仍可展開全部變體。
+    fn sym_item(&self, s: &str) -> CandidateItem {
+        let f = self.sym_flags(s);
+        if let Some(base) = self.sym.bases.get(s) {
+            let mut c = symbol_item(s, f | FLAG_VARIANTS);
+            c.code = base.clone();
+            return c;
+        }
+        let tone = self.user.skin_tone();
+        if f & FLAG_VARIANTS != 0 && tone > 0 {
+            if let Some(t) = self.toned(s, tone) {
+                let mut c = symbol_item(&t, self.sym_flags(&t) | FLAG_VARIANTS);
+                c.code = s.to_string();
+                return c;
             }
         }
-        self.sym.recent = v;
+        symbol_item(s, f)
+    }
+
+    /// 基本形的某個膚色版本：所有膚色修飾字都是這個膚色的第一個變體（雙人 emoji 取兩人同膚色）。
+    fn toned(&self, base: &str, tone: u8) -> Option<String> {
+        sym::variants(&self.dict, base).into_iter().map(|(v, _)| v).find(|v| skin_tone_of(v) == Some(tone)).map(str::to_string)
     }
 
     fn sym_flags(&self, s: &str) -> u32 {
@@ -230,6 +264,15 @@ impl Engine {
                     self.sym.flags.insert(s.to_string(), f);
                 }
             }
+            // 變體表的鍵是「基本形 Tab 序號（兩位十六進位）變體」。
+            for (k, f) in self.dict.text_entries(sym::VAR_ID) {
+                if let Some((base, rest)) = k.split_once('\t') {
+                    if let Some(v) = rest.get(2..) {
+                        self.sym.flags.entry(v.to_string()).or_insert(f);
+                        self.sym.bases.insert(v.to_string(), base.to_string());
+                    }
+                }
+            }
         }
         self.sym.tab = 0;
         self.sym.view = Some(View::Tab);
@@ -283,16 +326,16 @@ impl Engine {
         let Some(tab) = self.sym.tabs.get(self.sym.tab).cloned() else { return Vec::new() };
         match tab.kind {
             TabKind::Recent => {
-                let mut v: Vec<String> = self.sym.recent.clone();
+                let mut v: Vec<String> = self.user.recent_symbols();
                 for s in punct::SYMBOLS {
                     if !v.iter().any(|x| x == s) {
                         v.push(s.to_string());
                     }
                 }
-                v.iter().map(|s| symbol_item(s, self.sym_flags(s))).collect()
+                v.iter().map(|s| self.sym_item(s)).collect()
             }
             TabKind::Category(id) => {
-                sym::category_symbols(&self.dict, id).into_iter().map(|(s, f)| symbol_item(s, f)).collect()
+                sym::category_symbols(&self.dict, id).into_iter().map(|(s, _)| self.sym_item(s)).collect()
             }
             TabKind::AllSymbols => {
                 let blocks: Vec<(u16, String)> = sym::categories(&self.dict)
@@ -338,11 +381,11 @@ impl Engine {
         };
         // 最近用過的排前面。
         let mut v: Vec<CandidateItem> = Vec::new();
-        let recent = self.sym.recent.clone();
+        let recent = self.user.recent_symbols();
         let mut rest: Vec<CandidateItem> = Vec::new();
         for s in results {
-            let item = symbol_item(&s, self.sym_flags(&s));
-            if recent.contains(&s) {
+            let item = self.sym_item(&s);
+            if recent.contains(&item.text) {
                 v.push(item);
             } else {
                 rest.push(item);
@@ -376,7 +419,7 @@ impl Engine {
                     self.sym.tabs.iter().enumerate().map(|(i, t)| category_item(&t.name, i.to_string())).collect()
                 }
                 View::Block(id, _) => {
-                    let v = sym::category_symbols(&self.dict, id).into_iter().map(|(s, f)| symbol_item(s, f)).collect();
+                    let v = sym::category_symbols(&self.dict, id).into_iter().map(|(s, _)| self.sym_item(s)).collect();
                     self.filter_renderable(v)
                 }
                 View::Variants(base, _, _) => {
@@ -583,7 +626,7 @@ impl Engine {
             }
             SymAction::OpenVariants => {
                 if let Some(c) = self.candidates.get(self.highlight) {
-                    let base = c.text.clone();
+                    let base = if c.code.is_empty() { c.text.clone() } else { c.code.clone() };
                     let prev = Box::new(self.sym.view().clone());
                     self.sym.view = Some(View::Variants(base, self.highlight, prev));
                     self.refresh_symbols(0);
@@ -614,10 +657,23 @@ impl Engine {
         None
     }
 
+    /// 記住選了的符號（密碼欄位不記）。選了有膚色的變體就記成偏好膚色；
+    /// 在變體清單裡選了黃色的基本形則回到預設。
     fn remember_symbol(&mut self, s: &str) {
-        self.sym.recent.retain(|x| x != s);
-        self.sym.recent.insert(0, s.to_string());
-        self.sym.recent.truncate(MAX_RECENT);
+        if self.private {
+            return;
+        }
+        let now = self.now();
+        let ev = self.user.use_symbol(s, now);
+        self.record(ev);
+        let tone = match self.sym.view() {
+            View::Variants(base, ..) if base == s => Some(0),
+            _ => skin_tone_of(s),
+        };
+        if let Some(t) = tone {
+            let ev = self.user.set_skin_tone(t, now);
+            self.record(ev);
+        }
     }
 
     /// 符號候選的提示：名稱；有變體時加上「→ 變體」；碼位輸入畫不出來時提示。
@@ -625,7 +681,11 @@ impl Engine {
         if c.kind == CandidateKind::Category {
             return String::new();
         }
-        let mut s = sym::display_name(&self.dict, &c.text).unwrap_or("").to_string();
+        // 變體沒有自己的名稱時用基本形的（code 記著基本形）。
+        let mut s = sym::display_name(&self.dict, &c.text)
+            .or_else(|| sym::display_name(&self.dict, &c.code))
+            .unwrap_or("")
+            .to_string();
         if c.freq & FLAG_VARIANTS != 0 && !matches!(self.sym.view(), View::Variants(..)) {
             s.push_str("　→ 膚色");
         }

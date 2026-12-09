@@ -211,3 +211,49 @@ fn manual_words_and_quick_choices_reach_the_snapshot() {
     assert_eq!(texts(TableId::LastChoiceQ3, "su"), ["己"]);
     assert!(texts(TableId::LastChoice3, "su").is_empty());
 }
+
+#[test]
+fn recent_symbols_and_skin_tone_reach_the_snapshot() {
+    let dir = temp_dir("symbols");
+    let paths = Paths::new(&dir);
+    let sys = system();
+    // 兩個程式：一個用了 ○、♥（後來又換回黃色膚色），另一個較早換成膚色 3。
+    fs::write(
+        dir.join("journal").join("100.log"),
+        line(Event::Symbol { ms: t0(), text: "○".into() })
+            + &line(Event::Symbol { ms: t0() + 2000, text: "♥".into() })
+            + &line(Event::SkinTone { ms: t0() + 3000, tone: 0 }),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("journal").join("200.log"),
+        line(Event::Symbol { ms: t0() + 1000, text: "○".into() })
+            + &line(Event::Symbol { ms: t0() + 4000, text: "☃".into() })
+            + &line(Event::SkinTone { ms: t0() + 1000, tone: 3 }),
+    )
+    .unwrap();
+    let mut store = Store::open(&paths.db()).unwrap();
+    merge::merge(&paths, &mut store, &sys, false).unwrap();
+    let rows: Vec<String> = store.recent_symbol_rows().unwrap().into_iter().map(|(t, _)| t).collect();
+    assert_eq!(rows, ["☃", "♥", "○"]);
+    assert_eq!(store.symbol_pref("tone").unwrap(), Some(0));
+
+    let snap = Dict::from_bytes(&fs::read(paths.snap()).unwrap()).unwrap();
+    let mut e = Engine::new(Arc::new(system()));
+    e.set_user_dict(Some(Arc::new(snap)));
+    assert_eq!(e.recent_symbols(), ["☃", "♥", "○"]);
+    assert_eq!(e.skin_tone(), 0);
+
+    // 設定頁改預設膚色、清除最近使用。
+    store.transaction(|s| {
+        s.set_symbol_pref("tone", 2, merge::now_secs())?;
+        s.clear_recent_symbols()
+    })
+    .unwrap();
+    merge::write_snapshot(&paths, &store, &sys, merge::now_secs()).unwrap();
+    let snap = Dict::from_bytes(&fs::read(paths.snap()).unwrap()).unwrap();
+    e.set_user_dict(Some(Arc::new(snap)));
+    assert!(e.recent_symbols().is_empty());
+    assert_eq!(e.skin_tone(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}

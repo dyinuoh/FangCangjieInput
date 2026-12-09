@@ -44,7 +44,7 @@ use crate::wordcode::Rule;
 
 #[path = "sympanel.rs"]
 mod sympanel;
-pub use sympanel::{RenderCheck, MAX_RECENT};
+pub use sympanel::RenderCheck;
 use sympanel::{SymAction, SymbolState};
 
 /// 倉頡碼（含萬用字元）的最大長度。
@@ -1827,6 +1827,48 @@ mod tests {
     }
 
     #[test]
+    fn skin_tone_preference_and_recent_journal() {
+        let mut e = sym_engine();
+        let open_emoji_tab = |e: &mut Engine| {
+            e.process_key(&KeyInput::ch('`'));
+            for _ in 0..4 {
+                key(e, Key::Tab);
+            }
+        };
+        open_emoji_tab(&mut e);
+        key(&mut e, Key::Right);
+        e.process_key(&KeyInput::ch('3'));
+        assert_eq!(take(&mut e), "👍🏼");
+        assert_eq!(journal_kinds(&mut e), ["s 👍🏼", "t 2"]);
+        assert_eq!(e.skin_tone(), 2);
+        // 之後分類裡直接列偏好膚色，→ 仍展開全部變體。
+        open_emoji_tab(&mut e);
+        assert_eq!(texts(&e), ["👍🏼"]);
+        assert_eq!(e.candidate_comment(0), "讚　→ 膚色");
+        key(&mut e, Key::Right);
+        assert_eq!(texts(&e), ["👍", "👍🏻", "👍🏼", "👍🏽"]);
+        // 在變體裡選黃色的基本形：回到預設膚色。
+        e.process_key(&KeyInput::ch('1'));
+        assert_eq!(take(&mut e), "👍");
+        assert_eq!(journal_kinds(&mut e), ["s 👍", "t 0"]);
+        assert_eq!(e.recent_symbols(), ["👍", "👍🏼"]);
+        // 最近使用：變體也能展開。
+        e.process_key(&KeyInput::ch('`'));
+        assert_eq!(&texts(&e)[..2], ["👍", "👍🏼"]);
+        key(&mut e, Key::Right);
+        key(&mut e, Key::Right);
+        assert_eq!(texts(&e), ["👍", "👍🏻", "👍🏼", "👍🏽"]);
+        key(&mut e, Key::Escape);
+        key(&mut e, Key::Escape);
+        // 密碼欄位：不記。
+        e.set_private(true);
+        e.process_key(&KeyInput::ch('`'));
+        e.process_key(&KeyInput::ch('3'));
+        assert!(e.take_journal().is_empty());
+        assert_eq!(e.recent_symbols(), ["👍", "👍🏼"]);
+    }
+
+    #[test]
     fn emoji_variants() {
         let mut e = sym_engine();
         e.process_key(&KeyInput::ch('`'));
@@ -2422,6 +2464,8 @@ mod tests {
                     Event::Follow { prev, next, .. } => format!("f {prev} {next}"),
                     Event::Run { text, .. } => format!("r {text}"),
                     Event::Word { text, .. } => format!("w {text}"),
+                    Event::Symbol { text, .. } => format!("s {text}"),
+                    Event::SkinTone { tone, .. } => format!("t {tone}"),
                 }
             })
             .collect()

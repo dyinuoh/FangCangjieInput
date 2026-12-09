@@ -5,7 +5,9 @@
 
 use std::path::Path;
 
-use fangcang_core::learn::{decay, learnable, Event, RUN_WINDOW_SECS, USER_WORD_FREQ};
+use fangcang_core::learn::{
+    decay, learnable, Event, MAX_RECENT_SYMBOLS, PREF_SKIN_TONE, RUN_WINDOW_SECS, USER_WORD_FREQ,
+};
 use fangcang_core::Dict;
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -35,6 +37,8 @@ CREATE TABLE IF NOT EXISTS follow(
 );
 CREATE TABLE IF NOT EXISTS runs(text TEXT PRIMARY KEY, count INTEGER NOT NULL, last INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merged(file TEXT PRIMARY KEY, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS recent_symbols(text TEXT PRIMARY KEY, used INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS symbol_prefs(key TEXT PRIMARY KEY, value INTEGER NOT NULL, updated INTEGER NOT NULL);
 ";
 
 /// 分數低於這個值的紀錄在整理時刪掉（約 30 天沒用、原本只有 1 分的紀錄要 200 天才會到這裡）。
@@ -139,8 +143,65 @@ impl Store {
             }
             Event::Run { text, .. } => self.apply_run(text, at, system)?,
             Event::Word { text, .. } => self.apply_manual(text, at, system)?,
+            Event::Symbol { text, .. } => {
+                self.conn
+                    .execute(
+                        "INSERT INTO recent_symbols(text, used) VALUES(?1, ?2)
+                         ON CONFLICT(text) DO UPDATE SET used = MAX(used, excluded.used)",
+                        params![text, at as i64],
+                    )
+                    .map_err(err)?;
+            }
+            Event::SkinTone { tone, .. } => self.set_symbol_pref(PREF_SKIN_TONE, *tone as u32, at)?,
         }
         Ok(())
+    }
+
+    /// 設定符號偏好；比已記下的舊就不改（各程式的記錄檔合併順序不一定照時間）。
+    pub fn set_symbol_pref(&self, key: &str, value: u32, at: u64) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO symbol_prefs(key, value, updated) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated = excluded.updated
+                 WHERE excluded.updated >= symbol_prefs.updated",
+                params![key, value, at as i64],
+            )
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn symbol_pref(&self, key: &str) -> Result<Option<u32>> {
+        self.conn
+            .query_row("SELECT value FROM symbol_prefs WHERE key = ?1", params![key], |r| r.get::<_, i64>(0))
+            .optional()
+            .map(|v| v.map(|v| v.clamp(0, u32::MAX as i64) as u32))
+            .map_err(err)
+    }
+
+    /// 清除最近使用的符號。
+    pub fn clear_recent_symbols(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM recent_symbols", []).map_err(err)?;
+        Ok(())
+    }
+
+    /// 最近使用的符號（新的在前，最多 [`MAX_RECENT_SYMBOLS`] 個）與最後使用的 Unix 秒。
+    pub fn recent_symbol_rows(&self) -> Result<Vec<(String, u64)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT text, used FROM recent_symbols ORDER BY used DESC, text LIMIT ?1")
+            .map_err(err)?;
+        let it = st
+            .query_map(params![MAX_RECENT_SYMBOLS as i64], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.max(0) as u64)))
+            .map_err(err)?;
+        it.collect::<std::result::Result<_, _>>().map_err(err)
+    }
+
+    pub fn symbol_pref_rows(&self) -> Result<Vec<(String, u32)>> {
+        let mut st = self.conn.prepare("SELECT key, value FROM symbol_prefs").map_err(err)?;
+        let it = st
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.clamp(0, u32::MAX as i64) as u32)))
+            .map_err(err)?;
+        it.collect::<std::result::Result<_, _>>().map_err(err)
     }
 
     /// 手動加詞（Ctrl+Alt+=）：系統詞略過；已有的使用者詞只取消「已刪除」，不改權重。
@@ -225,6 +286,14 @@ impl Store {
         self.conn
             .execute("DELETE FROM runs WHERE last < ?1", params![now as i64 - RUN_WINDOW_SECS as i64])
             .map_err(err)?;
+        // 最近使用的符號只留最新的幾個。
+        self.conn
+            .execute(
+                "DELETE FROM recent_symbols WHERE text NOT IN
+                 (SELECT text FROM recent_symbols ORDER BY used DESC, text LIMIT ?1)",
+                params![MAX_RECENT_SYMBOLS as i64],
+            )
+            .map_err(err)?;
         Ok(())
     }
 
@@ -299,10 +368,10 @@ impl Store {
         Ok(())
     }
 
-    /// 清除全部學習資料（使用者詞、加成、接續、上次選擇、連打紀錄）。
+    /// 清除全部學習資料（使用者詞、加成、接續、上次選擇、連打紀錄、最近使用的符號）。
     pub fn clear_all(&self) -> Result<()> {
         self.conn
-            .execute_batch("DELETE FROM words; DELETE FROM usage; DELETE FROM last_choice; DELETE FROM follow; DELETE FROM runs;")
+            .execute_batch("DELETE FROM words; DELETE FROM usage; DELETE FROM last_choice; DELETE FROM follow; DELETE FROM runs; DELETE FROM recent_symbols;")
             .map_err(err)
     }
 

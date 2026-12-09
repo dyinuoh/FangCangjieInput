@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
+use fangcang_core::learn::{MAX_SKIN_TONE, PREF_SKIN_TONE};
 use fangcang_core::Dict;
 use fangcang_helper::merge::{self, Paths};
 use fangcang_helper::store::{Store, WordRow};
@@ -55,6 +56,9 @@ const ID_TABLES: i32 = 110;
 const ID_QUICK_LABEL: i32 = 111;
 const ID_QUICK: i32 = 112;
 const ID_SPEECH: i32 = 113;
+const ID_TONE_LABEL: i32 = 114;
+const ID_TONE: i32 = 115;
+const ID_CLEAR_SYMBOLS: i32 = 116;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -261,6 +265,13 @@ impl App {
         send(item(self.hwnd, ID_TABLES), CB_SETCURSEL, tables, 0);
         let quick = usize::from(settings::get(settings::QUICK) != 0);
         send(item(self.hwnd, ID_QUICK), CB_SETCURSEL, quick, 0);
+        let tone = self
+            .store
+            .as_ref()
+            .and_then(|s| s.symbol_pref(PREF_SKIN_TONE).ok().flatten())
+            .unwrap_or(0)
+            .min(MAX_SKIN_TONE as u32) as usize;
+        send(item(self.hwnd, ID_TONE), CB_SETCURSEL, tone, 0);
         // 詞庫沒有五代碼表時只能用三代。
         let has5 = self.system.as_ref().is_some_and(|d| d.has_table(fangcang_core::TableId::Cangjie5));
         // SAFETY: 子視窗有效。
@@ -369,6 +380,13 @@ fn create_controls(hwnd: HWND) {
         let t = w(s);
         send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
     }
+    create_child(hwnd, "STATIC", "符號表的預設膚色：", 0, 0, ID_TONE_LABEL);
+    let combo = create_child(hwnd, "COMBOBOX", "", dropdown, 0, ID_TONE);
+    for s in ["黃色（不指定膚色）", "淺膚色", "中淺膚色", "中等膚色", "中深膚色", "深膚色"] {
+        let t = w(s);
+        send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
+    }
+    create_child(hwnd, "BUTTON", "清除最近使用的符號", button, 0, ID_CLEAR_SYMBOLS);
     create_child(
         hwnd,
         "STATIC",
@@ -467,7 +485,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 3 + l.px(30) + row + l.px(8) + gap;
+    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 4 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [ID_PREEDIT, ID_ASSOC, ID_CHARFIRST, ID_LEARNING, ID_AUTOSTART] {
@@ -480,6 +498,11 @@ fn layout(hwnd: HWND) {
         place(combo, inner + label_w, y, l.px(300).min(cw - inner * 2 - label_w), l.px(200));
         y += row + l.px(4);
     }
+    place(ID_TONE_LABEL, inner, y + l.px(4), label_w, row);
+    let tone_w = l.px(170).min(cw - inner * 2 - label_w);
+    place(ID_TONE, inner + label_w, y, tone_w, l.px(200));
+    place(ID_CLEAR_SYMBOLS, inner + label_w + tone_w + gap, y - 1, l.px(160), row + 2);
+    y += row + l.px(4);
     place(ID_HINT, inner, y + l.px(2), cw - 2 * inner, row);
     y += row + l.px(4);
     place(ID_SPEECH, inner, y, l.px(130), row + 2);
@@ -661,7 +684,7 @@ fn on_export(hwnd: HWND) {
 fn on_clear(hwnd: HWND) {
     let answer = message_box(
         hwnd,
-        "要清除全部學習資料嗎？\n\n使用者詞、選字偏好、接續紀錄都會刪除，無法復原。\n已經開著的程式要重新開啟後才會完全忘記。",
+        "要清除全部學習資料嗎？\n\n使用者詞、選字偏好、接續紀錄、最近使用的符號都會刪除，無法復原。\n已經開著的程式要重新開啟後才會完全忘記。",
         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
     );
     if answer != IDYES {
@@ -677,6 +700,41 @@ fn on_clear(hwnd: HWND) {
     });
     if let Some(Err(e)) = r {
         message_box(hwnd, &format!("無法清除：{e}"), MB_ICONWARNING);
+    }
+}
+
+/// 改符號表的預設膚色：寫進 user.db、立即產生新快照。
+fn on_tone(hwnd: HWND) {
+    let sel = send(item(hwnd, ID_TONE), CB_GETCURSEL, 0, 0);
+    let Ok(tone) = u32::try_from(sel) else { return };
+    let r = with_app(|a| -> Result<(), String> {
+        let Some(store) = a.store.as_mut() else { return Err(a.error.clone().unwrap_or_default()) };
+        store.transaction(|s| s.set_symbol_pref(PREF_SKIN_TONE, tone.min(MAX_SKIN_TONE as u32), now()))?;
+        a.publish()
+    });
+    if let Some(Err(e)) = r {
+        message_box(hwnd, &format!("無法儲存：{e}"), MB_ICONWARNING);
+    }
+}
+
+/// 清除最近使用的符號。先合併還沒合併的記錄，免得清掉後又被舊記錄加回來。
+fn on_clear_symbols(hwnd: HWND) {
+    let r = with_app(|a| -> Result<(), String> {
+        a.merge(false)?;
+        let Some(store) = a.store.as_mut() else { return Err(a.error.clone().unwrap_or_default()) };
+        store.transaction(|s| s.clear_recent_symbols())?;
+        a.publish()?;
+        a.refresh_status();
+        Ok(())
+    });
+    match r {
+        Some(Err(e)) => {
+            message_box(hwnd, &format!("無法清除：{e}"), MB_ICONWARNING);
+        }
+        Some(Ok(())) => {
+            message_box(hwnd, "已清除最近使用的符號。", MB_ICONINFORMATION);
+        }
+        None => {}
     }
 }
 
@@ -779,7 +837,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 640 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 670 * dpi / 96 };
             0
         }
         WM_COMMAND => {
@@ -790,6 +848,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     on_option(hwnd, id)
                 }
                 ID_RULE | ID_TABLES | ID_QUICK if code == CBN_SELCHANGE => on_option(hwnd, id),
+                ID_TONE if code == CBN_SELCHANGE => on_tone(hwnd),
+                ID_CLEAR_SYMBOLS => on_clear_symbols(hwnd),
                 ID_ADD => on_add(hwnd),
                 ID_DELETE => on_delete(hwnd),
                 ID_IMPORT => on_import(hwnd),

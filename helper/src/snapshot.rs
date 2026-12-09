@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use fangcang_core::fcd::{write_ext, SourceEntry, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, RUNS_ID, USAGE_ID};
+use fangcang_core::fcd::{
+    write_ext, SourceEntry, FOLLOW_ID, FOLLOW_SEP, LEXICON_ID, RECENT_SYMBOLS_ID, RUNS_ID, SYMBOL_PREFS_ID, USAGE_ID,
+};
 use fangcang_core::derive::CharCodes;
 use fangcang_core::learn::{decay, last_choice_table, CHAR_TABLES, RUN_WINDOW_SECS};
 use fangcang_core::{Dict, TableId};
@@ -75,9 +77,23 @@ pub fn build(store: &Store, system: &Dict, now: u64) -> Result<Vec<u8>> {
         .map(|(t, last)| (t, last.min(u32::MAX as u64) as u32))
         .collect();
 
+    let recent: Vec<(String, u32)> = store
+        .recent_symbol_rows()?
+        .into_iter()
+        .map(|(t, used)| (t, used.min(u32::MAX as u64) as u32))
+        .collect();
+    let prefs = store.symbol_pref_rows()?;
+
     write_ext(
         &tables,
-        &[(LEXICON_ID, lexicon), (USAGE_ID, usage), (FOLLOW_ID, follow), (RUNS_ID, runs)],
+        &[
+            (LEXICON_ID, lexicon),
+            (USAGE_ID, usage),
+            (FOLLOW_ID, follow),
+            (RUNS_ID, runs),
+            (RECENT_SYMBOLS_ID, recent),
+            (SYMBOL_PREFS_ID, prefs),
+        ],
         now.min(u32::MAX as u64) as u32,
     )
     .map_err(|e| format!("產生快照失敗：{e}"))

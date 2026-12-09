@@ -54,6 +54,10 @@ pub const RUNS_ID: u32 = 35;
 pub const FOLLOW_SEP: char = '\u{1f}';
 /// 系統詞庫：單字的注音讀音（「字\t注音」→ 讀音的常用程度，越大越常用）。發音的學習功能用。
 pub const ZHUYIN_ID: u32 = 36;
+/// 使用者快照：最近使用的符號（符號 → 最後使用的 Unix 秒）。
+pub const RECENT_SYMBOLS_ID: u32 = 46;
+/// 使用者快照：符號表的偏好（例如 "tone" → 偏好膚色 0–5）。
+pub const SYMBOL_PREFS_ID: u32 = 47;
 
 fn is_text_table(id: u32) -> bool {
     (32..48).contains(&id)
