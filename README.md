@@ -173,7 +173,7 @@ DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件
 
 ### 安裝程式
 
-需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 以上。
+需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 7 以上。
 
 ```powershell
 ./build.ps1

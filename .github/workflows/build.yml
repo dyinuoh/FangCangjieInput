@@ -32,7 +32,15 @@ jobs:
       - name: 安裝 Inno Setup
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
-        run: choco install innosetup --no-progress -y
+        # 官方安裝檔，核對 SHA-256 後以目前使用者身分安裝（需要 7 版內附的繁體中文語言檔）。
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest $url -OutFile $exe
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          if ($hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') { throw "Inno Setup 安裝檔檢核碼不符：$hash" }
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup 安裝失敗（$($p.ExitCode)）" }
 
       - name: 編譯安裝程式
         if: startsWith(github.ref, 'refs/tags/v')

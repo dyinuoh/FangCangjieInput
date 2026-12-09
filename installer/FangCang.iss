@@ -1,5 +1,5 @@
 ﻿; SPDX-License-Identifier: GPL-3.0-or-later
-; 方倉輸入法安裝程式（Inno Setup 6.3 以上）。
+; 方倉輸入法安裝程式（Inno Setup 7 以上；需要其內附的繁體中文語言檔）。
 ; 由 installer\build-installer.ps1 編譯：ISCC /DAppVersion=<版本> installer\FangCang.iss
 ;
 ; 安裝內容：
@@ -50,11 +50,7 @@ Compression=lzma2/max
 SolidCompression=yes
 
 [Languages]
-#if FileExists(AddBackslash(SourcePath) + "ChineseTraditional.isl")
-Name: "cht"; MessagesFile: "ChineseTraditional.isl"
-#else
-Name: "en"; MessagesFile: "compiler:Default.isl"
-#endif
+Name: "cht"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
 
 [Tasks]
 Name: "addtip"; Description: "把方倉加入目前使用者的輸入法清單（中文（台灣））"

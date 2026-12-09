@@ -4,7 +4,7 @@
   編譯安裝程式：build\installer\FangCang-Setup-<版本>.exe 與其 SHA-256 檢核檔。
 
 .DESCRIPTION
-  需要先以 ./build.ps1 建出 x64 與 x86 Release，並安裝 Inno Setup 6.3 以上（ISCC.exe）。
+  需要先以 ./build.ps1 建出 x64 與 x86 Release，並安裝 Inno Setup 7 以上（ISCC.exe）。
   版本號取自 Cargo.toml 的 [workspace.package] version（與 DLL 的版本資訊相同）。
   本腳本不會安裝或註冊輸入法。
 
@@ -21,14 +21,12 @@ $root = Split-Path $PSScriptRoot -Parent
 function Find-Iscc {
     $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-    $candidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:USERPROFILE 'scoop\apps\inno-setup\current\ISCC.exe')
-    )
+    $candidates = @(foreach ($dir in ${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs')) {
+        Join-Path $dir 'Inno Setup 7\ISCC.exe'
+    })
+    $candidates += Join-Path $env:USERPROFILE 'scoop\apps\inno-setup\current\ISCC.exe'
     foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
-    throw '找不到 ISCC.exe，請安裝 Inno Setup 6.3 以上，或以 -Iscc 指定路徑。'
+    throw '找不到 ISCC.exe，請安裝 Inno Setup 7 以上，或以 -Iscc 指定路徑。'
 }
 
 $cargo = Get-Content (Join-Path $root 'Cargo.toml') -Raw
