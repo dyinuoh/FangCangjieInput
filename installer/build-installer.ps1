@@ -19,13 +19,18 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 
 function Find-Iscc {
-    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $candidates = @(foreach ($dir in ${env:ProgramFiles(x86)}, $env:ProgramFiles, (Join-Path $env:LOCALAPPDATA 'Programs')) {
+    # 先找 7 版的固定位置：PATH 上可能是舊的 6 版（例如 GitHub 的 Windows 執行環境內建 6 版），沒有繁體中文語言檔。
+    $candidates = @(foreach ($dir in (Join-Path $env:LOCALAPPDATA 'Programs'), ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
         Join-Path $dir 'Inno Setup 7\ISCC.exe'
     })
     $candidates += Join-Path $env:USERPROFILE 'scoop\apps\inno-setup\current\ISCC.exe'
-    foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $candidates += $cmd.Source }
+    foreach ($c in $candidates) {
+        if (-not (Test-Path $c)) { continue }
+        if (Test-Path (Join-Path (Split-Path $c) 'Languages\ChineseTraditional.isl')) { return $c }
+        Write-Host "    略過 $c（沒有繁體中文語言檔，需要 Inno Setup 7 以上）"
+    }
     throw '找不到 ISCC.exe，請安裝 Inno Setup 7 以上，或以 -Iscc 指定路徑。'
 }
 

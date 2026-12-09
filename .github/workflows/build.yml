@@ -39,7 +39,7 @@ jobs:
           Invoke-WebRequest $url -OutFile $exe
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
           if ($hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') { throw "Inno Setup 安裝檔檢核碼不符：$hash" }
-          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait -PassThru
+          $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$env:RUNNER_TEMP\inno7`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Inno Setup 安裝失敗（$($p.ExitCode)）" }
 
       - name: 編譯安裝程式
@@ -51,7 +51,7 @@ jobs:
           if ($cargo -notmatch 'version = "(\d+\.\d+\.\d+)"' -or $Matches[1] -ne $tag) {
             throw "標籤 v$tag 與 Cargo.toml 的版本 $($Matches[1]) 不同"
           }
-          ./installer/build-installer.ps1
+          ./installer/build-installer.ps1 -Iscc "$env:RUNNER_TEMP\inno7\ISCC.exe"
 
       - name: 上傳建置結果
         uses: actions/upload-artifact@v4
