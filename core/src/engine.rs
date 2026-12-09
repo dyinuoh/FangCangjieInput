@@ -52,6 +52,8 @@ pub const MAX_WILDCARD_RESULTS: usize = 450;
 pub const MAX_PREEDIT_CHARS: usize = 20;
 /// 前綴補全最多列幾個詞。
 const MAX_COMPLETIONS: usize = 3;
+/// 前綴補全最多列幾個單字（碼還沒打完的字）。
+const MAX_CHAR_COMPLETIONS: usize = 3;
 /// 自動挑字時每段最多考慮幾個候選。
 const MAX_OPTIONS: usize = 6;
 /// 自動挑字只調整插入點往前幾段。
@@ -813,6 +815,20 @@ impl Engine {
                 out.push(item(&text, code.to_string(), CandidateKind::Word, freq));
             }
         }
+        // 單字補全：碼還沒打完的常用字（例如 hooo → 從 hoooo）。和沒學過的詞同一層依頻率排，
+        // 所以常用字排在罕用的全碼詞前面，但一定在完整碼的字後面；候選旁會註明完整字根。
+        if code.len() >= 3 && code.len() < MAX_INPUT_LEN && !self.quick_active() {
+            let mut n = 0;
+            for m in self.dict.search(ct, &format!("{code}*"), PAGE_SIZE * 4) {
+                if n >= MAX_CHAR_COMPLETIONS || m.freq == 0 {
+                    break;
+                }
+                if m.code != code && !out.iter().any(|c| c.text == m.text) {
+                    out.push(item(m.text, m.code, CandidateKind::Completion, m.freq));
+                    n += 1;
+                }
+            }
+        }
         // 排序：分數 = ln(頻率) + 學習加成。「單字全碼優先」時沒學過的詞排在字後面；
         // 輔碼表的字（沒學過時）排在主碼表的字後面。
         let now = self.now();
@@ -821,7 +837,9 @@ impl Engine {
             .map(|c| {
                 let u = self.user.usage(&c.text, now);
                 let learned = u >= 0.05;
-                let tier = if learned {
+                let tier = if c.kind == CandidateKind::Completion {
+                    2
+                } else if learned {
                     0
                 } else if aux_texts.contains(&c.text) {
                     1
@@ -1981,6 +1999,24 @@ mod tests {
         assert_eq!(e.candidates()[0].kind, CandidateKind::Completion);
         assert_eq!(e.candidate_comment(0), "竹戈人弓");
         key(&mut e, Key::Escape);
+        // 單字補全：碼還沒打完的字也列出，旁邊註明完整字根（egcr → 灣 egcrf）。
+        type_str(&mut e, "egcr");
+        assert_eq!(texts(&e), ["灣"]);
+        assert_eq!(e.candidates()[0].kind, CandidateKind::Completion);
+        assert_eq!(e.candidate_comment(0), "水土金口火");
+        key(&mut e, Key::Escape);
+        // 常用字的補全排在罕用的全碼詞前面：hooo → 從（hoooo）、製作人。
+        type_str(&mut e, "hooo");
+        assert_eq!(texts(&e), ["從", "製作人"]);
+        assert_eq!(e.candidate_comment(0), "竹人人人人");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "從");
+        clear(&mut e);
+        // 打滿五碼就沒有單字補全。
+        type_str(&mut e, "hoooo");
+        assert_eq!(texts(&e), ["從"]);
+        assert_eq!(e.candidates()[0].kind, CandidateKind::Char);
+        clear(&mut e);
         type_str(&mut e, "hi");
         assert!(!e.candidates_visible());
         // 規則二。

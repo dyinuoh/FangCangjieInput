@@ -886,6 +886,7 @@ pub(crate) mod tests {
             se("ir", "台", 53731),
             se("egcrf", "灣", 20000),
             se("mf", "下", 40000),
+            se("hoooo", "從", 21443),
         ];
         // 五代：「中」相同；「骨」只在五代；「己」五代另有碼 sv（測三五代並用）。
         let c5 = vec![se("l", "中", 80888), se("bbb", "骨", 5000), se("sv", "己", 6000)];
@@ -897,6 +898,7 @@ pub(crate) mod tests {
             se("husu", "自己", 35000),
             se("mfoj", "下午", 5000),
             se("iref", "台灣", 24111),
+            se("hooo", "製作人", 152),
         ];
         let w2 = vec![se("llyk", "中文", 1960), se("mubvw", "電腦", 4748)];
         // 簡易：由三代碼推導。
@@ -928,7 +930,7 @@ pub(crate) mod tests {
     fn roundtrip_and_order() {
         let d = sample_dict();
         assert!(d.has_table(TableId::Cangjie3));
-        assert_eq!(d.entry_count(TableId::Cangjie3), 18);
+        assert_eq!(d.entry_count(TableId::Cangjie3), 19);
         let su: Vec<_> = d.lookup(TableId::Cangjie3, "su").iter().map(|c| c.text).collect();
         assert_eq!(su, ["已", "己", "巳"]);
         assert_eq!(d.lookup(TableId::Cangjie3, "l")[0].text, "中");
@@ -1026,7 +1028,7 @@ pub(crate) mod tests {
         assert!(d.search(TableId::Cangjie3, "*z", 10).is_empty());
         // 前綴補全：h 開頭的詞碼。
         let r: Vec<_> = d.search(TableId::Words3R1, "h*", 10).iter().map(|m| m.text).collect();
-        assert_eq!(r, ["我們", "自己"]);
+        assert_eq!(r, ["我們", "自己", "製作人"]);
     }
 
     #[test]

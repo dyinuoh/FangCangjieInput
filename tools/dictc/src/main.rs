@@ -562,6 +562,8 @@ fn simulate(pos: &[String]) -> Result<()> {
             e.process_key(&KeyInput::ch(c));
         }
         let first = e.candidates().first().map(|c| c.text.clone()).unwrap_or_default();
+        let list: Vec<String> = e.candidates().iter().take(9).map(|c| c.text.clone()).collect();
+        println!("{code}	候選 {}", list.join(" "));
         e.process_key(&KeyInput::plain(Key::Space));
         let assoc: Vec<_> = if e.is_association() {
             e.candidates().iter().map(|c| c.text.as_str()).collect()
