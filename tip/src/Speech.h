@@ -38,6 +38,10 @@ public:
     // 只留漢字（英文、數字、標點不唸）。
     static std::wstring HanOnly(const std::wstring& text);
 
+    // 請方倉助手打開主視窗（speechSettings 為真時開發音設定）。助手在執行時經發音管道通知它；
+    // 沒在執行時啟動 FangCang.exe（商店程式裡不啟動，因為會被關在 AppContainer 裡）。
+    static void OpenHelper(bool speechSettings) noexcept;
+
 private:
     bool Wants(SpeechKind kind) const noexcept;
     SpeechOptions opts_;

@@ -5,6 +5,7 @@
 //! 命令列：
 //!   FangCang.exe                 開啟視窗（已在執行時叫出原本的視窗）
 //!   FangCang.exe --background    只放在通知區域（開機啟動用）
+//!   FangCang.exe --speech-settings  打開發音設定（已在執行時叫出原本那份的發音設定）
 //!   FangCang.exe --merge         合併一次學習記錄並產生快照後結束（結束代碼 0 = 成功）
 //!   FangCang.exe --setup [--add-tip]  安裝程式用：開機啟動、建立使用者資料夾，並可加入輸入法清單
 //!   FangCang.exe --cleanup       移除程式用：取消開機啟動、從輸入法清單移除
@@ -40,6 +41,7 @@ pub struct Args {
     pub system: Option<PathBuf>,
     pub speak_test: Option<String>,
     pub wav: Option<PathBuf>,
+    pub speech_settings: bool,
 }
 
 fn parse_args() -> Args {
@@ -56,6 +58,7 @@ fn parse_args() -> Args {
             "--system" => a.system = it.next().map(PathBuf::from),
             "--speak-test" => a.speak_test = it.next(),
             "--wav" => a.wav = it.next().map(PathBuf::from),
+            "--speech-settings" => a.speech_settings = true,
             _ => {}
         }
     }

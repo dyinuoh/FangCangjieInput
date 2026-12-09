@@ -175,7 +175,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
     langBar_ = new (std::nothrow) LangBarButton(
         [this]() -> uint32_t { return engine_ ? engine_->Mode() : 0; },
-        [this]() { ToggleChinese(compositionContext_.Get()); });
+        [this]() { ToggleChinese(compositionContext_.Get()); },
+        [this](POINT pt) { ShowModeMenu(pt); });
     ComPtr<ITfLangBarItemMgr> langBarMgr;
     if (langBar_ && SUCCEEDED(threadMgr_.As(&langBarMgr)))
         langBarAdded_ = SUCCEEDED(langBarMgr->AddItem(langBar_));
@@ -482,6 +483,76 @@ void TextService::ToggleChinese(ITfContext* ctx) {
     if (target) UpdateDocument(target);
     SyncModeToSystem();
     speech_.Say(SpeechKind::Mode, (engine_->Mode() & FC_MODE_CHINESE) ? L"中文" : L"英文", false);
+}
+
+void TextService::ToggleFullWidth() {
+    if (!engine_) return;
+    engine_->SetMode(engine_->Mode() ^ FC_MODE_FULLWIDTH);
+    SyncModeToSystem();
+}
+
+namespace {
+enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings };
+
+const wchar_t* HotkeyLabel(DWORD hotkey) {
+    switch (hotkey) {
+    case 1: return L"\tCtrl+Alt+'";
+    case 2: return L"\tCtrl+Alt+;";
+    case 3: return L"\tCtrl+Alt+/";
+    case 4: return L"\tCtrl+Shift+F12";
+    }
+    return L"";
+}
+}  // namespace
+
+void TextService::ShowModeMenu(POINT pt) {
+    speech_.Reload();
+    const uint32_t mode = engine_ ? engine_->Mode() : 0;
+    const UINT noEngine = engine_ ? 0 : MF_GRAYED;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | noEngine | ((mode & FC_MODE_CHINESE) ? MF_CHECKED : 0), kMenuChinese,
+                L"中文\tShift");
+    AppendMenuW(menu, MF_STRING | noEngine | ((mode & FC_MODE_FULLWIDTH) ? MF_CHECKED : 0), kMenuFullWidth,
+                L"全形\tShift+空白");
+    const std::wstring speechLabel = std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey);
+    AppendMenuW(menu, MF_STRING | (speech_.options().enabled ? MF_CHECKED : 0), kMenuSpeech, speechLabel.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuHelper, L"方倉助手（選項與使用者詞）…");
+    AppendMenuW(menu, MF_STRING, kMenuSpeechSettings, L"發音設定…");
+
+    UINT cmd = 0;
+    wchar_t test[16];
+    if (GetEnvironmentVariableW(L"FANGCANG_TEST_MENU", test, ARRAYSIZE(test)) > 0) {
+        cmd = static_cast<UINT>(_wtoi(test));  // 整合測試：不顯示選單，直接執行這一項
+    } else {
+        // 選單需要本執行緒的視窗當擁有者；用一個看不見的暫時視窗，結束後把前景還給原本的視窗。
+        HWND prev = GetForegroundWindow();
+        HWND owner = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, pt.x, pt.y, 0, 0, nullptr, nullptr,
+                                     g_hInst, nullptr);
+        if (owner) {
+            SetForegroundWindow(owner);
+            cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON |
+                                                               TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
+                                                     pt.x, pt.y, owner, nullptr));
+            PostMessageW(owner, WM_NULL, 0, 0);
+            DestroyWindow(owner);
+            if (prev && IsWindow(prev)) SetForegroundWindow(prev);
+        }
+    }
+    DestroyMenu(menu);
+    RunModeMenuCommand(cmd);
+}
+
+void TextService::RunModeMenuCommand(UINT cmd) {
+    switch (cmd) {
+    case kMenuChinese: ToggleChinese(compositionContext_.Get()); break;
+    case kMenuFullWidth: ToggleFullWidth(); break;
+    case kMenuSpeech: speech_.Toggle(); break;
+    case kMenuHelper: Speech::OpenHelper(false); break;
+    case kMenuSpeechSettings: Speech::OpenHelper(true); break;
+    default: break;
+    }
 }
 
 void TextService::SyncModeToSystem() {

@@ -8,6 +8,7 @@
 //    輸入法」這一步沒有測到（那需要先註冊輸入法）。
 #include <windows.h>
 #include <msctf.h>
+#include <ctffunc.h>
 #include <textstor.h>
 #include <UIAutomation.h>
 #include <userenv.h>
@@ -1175,6 +1176,45 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         m = sink.Take(1);
         Check(f12 == TRUE && m.size() == 1 && m[0] == said(L"toggle", L"發音關"), "Ctrl+Shift+F12 也可以設成快捷鍵");
         SetTestOption(L"SpeechHotkey", 1);
+
+        // 工作列輸入指示器的右鍵選單（FANGCANG_TEST_MENU 指定要執行的項目，不顯示選單）。
+        {
+            ComPtr<ITfLangBarItemMgr> lbMgr;
+            ComPtr<ITfLangBarItem> lbItem;
+            ComPtr<ITfLangBarItemButton> button;
+            const bool found = SUCCEEDED(threadMgr.As(&lbMgr)) &&
+                               SUCCEEDED(lbMgr->GetItem(GUID_LBI_INPUTMODE, &lbItem)) &&
+                               SUCCEEDED(lbItem.As(&button));
+            Check(found, "找得到輸入指示器的中英按鈕");
+            auto menuCommand = [&](const wchar_t* id) {
+                SetEnvironmentVariableW(L"FANGCANG_TEST_MENU", id);
+                const bool ok = found && SUCCEEDED(button->OnClick(TF_LBI_CLK_RIGHT, POINT{100, 100}, nullptr));
+                SetEnvironmentVariableW(L"FANGCANG_TEST_MENU", nullptr);
+                return ok;
+            };
+            Check(menuCommand(L"3") && GetTestOption(L"Speech", 9) == 1, "右鍵選單打開發音（寫回登錄）");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"toggle", L"發音開"), "右鍵選單切換發音時唸「發音開」");
+            Check(menuCommand(L"1"), "右鍵選單切到英文");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"mode", L"英文") &&
+                      readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == 0,
+                  "右鍵選單切到英文：唸「英文」、compartment 同步");
+            menuCommand(L"1");
+            sink.Take(1);
+            Check(menuCommand(L"2") &&
+                      readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == (kNative | kFull),
+                  "右鍵選單切到全形");
+            menuCommand(L"2");
+            Check(readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) == kNative, "右鍵選單切回半形");
+            Check(menuCommand(L"5"), "右鍵選單：發音設定");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == "1\topen\tspeech", "發音設定經管道請方倉助手開視窗");
+            Check(menuCommand(L"4"), "右鍵選單：方倉助手");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == "1\topen\tsettings", "方倉助手經管道請它開主視窗");
+            Check(menuCommand(L"0") && sink.Take(0).empty(), "選單按 Esc（沒選任何項目）什麼都不做");
+        }
         SetTestOption(L"Speech", 0);
         Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "發音測試結束");
     }

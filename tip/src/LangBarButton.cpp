@@ -24,8 +24,9 @@ bool TaskbarIsLight() {
 
 }  // namespace
 
-LangBarButton::LangBarButton(std::function<uint32_t()> getMode, std::function<void()> onClick)
-    : getMode_(std::move(getMode)), onClick_(std::move(onClick)) {
+LangBarButton::LangBarButton(std::function<uint32_t()> getMode, std::function<void()> onClick,
+                             std::function<void(POINT)> onMenu)
+    : getMode_(std::move(getMode)), onClick_(std::move(onClick)), onMenu_(std::move(onMenu)) {
     DllAddRef();
 }
 
@@ -34,6 +35,7 @@ LangBarButton::~LangBarButton() { DllRelease(); }
 void LangBarButton::Detach() {
     getMode_ = nullptr;
     onClick_ = nullptr;
+    onMenu_ = nullptr;
     sink_.Reset();
 }
 
@@ -95,8 +97,14 @@ STDMETHODIMP LangBarButton::GetTooltipString(BSTR* pbstrToolTip) {
     return *pbstrToolTip ? S_OK : E_OUTOFMEMORY;
 }
 
-STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT, const RECT*) {
-    if (click == TF_LBI_CLK_LEFT && onClick_) onClick_();
+STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
+    if (click == TF_LBI_CLK_LEFT && onClick_) {
+        onClick_();
+    } else if (click == TF_LBI_CLK_RIGHT && onMenu_) {
+        // 選單期間 Deactivate 可能清掉 onMenu_：先複製一份再呼叫。
+        auto menu = onMenu_;
+        menu(pt);
+    }
     return S_OK;
 }
 

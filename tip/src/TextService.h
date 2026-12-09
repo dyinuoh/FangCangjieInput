@@ -79,6 +79,10 @@ private:
     void CommitPending(bool allowAsync);
     // 切換中英；ctx 用來送出切換時打到一半的碼。
     void ToggleChinese(ITfContext* ctx);
+    void ToggleFullWidth();
+    // 工作列輸入指示器的右鍵選單。
+    void ShowModeMenu(POINT pt);
+    void RunModeMenuCommand(UINT cmd);
     // Ctrl+Alt+=：把組字區已選好的字（沒有時用選取的文字）加成使用者詞，並顯示結果。
     void AddWord(ITfContext* ctx);
     // 文字游標附近的螢幕位置（給候選視窗與提示用）。只能在 edit session 中呼叫。

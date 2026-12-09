@@ -3,6 +3,7 @@
 
 #include <cwchar>
 
+#include "Globals.h"
 #include "Log.h"
 
 namespace fc {
@@ -76,32 +77,66 @@ bool ServerLooksRight(HANDLE pipe) {
     return _wcsicmp(file, L"FangCang.exe") == 0;
 }
 
-// 送一則訊息：連得上就寫，寫不完就取消；絕不等待方倉助手。
-void SendLine(const std::string& line) noexcept {
+// 送一則訊息：連得上就寫，寫不完就取消；絕不等待方倉助手。送出時回傳 true。
+// allowForeground 為真時先允許方倉助手把視窗帶到前景（開設定視窗用）。
+bool SendLine(const std::string& line, bool allowForeground = false) noexcept {
     wchar_t name[128];
     PipeName(name, ARRAYSIZE(name));
     // 只要求寫入資料的權限；SECURITY_IDENTIFICATION 讓伺服器無法以使用者身分做事。
     HANDLE h = CreateFileW(name, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0, nullptr, OPEN_EXISTING,
                            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;  // 方倉助手沒在執行，或管道忙碌：不唸。
+    if (h == INVALID_HANDLE_VALUE) return false;  // 方倉助手沒在執行，或管道忙碌：不唸。
     if (!ServerLooksRight(h)) {
         Log(L"發音管道的伺服器不是方倉助手，略過");
         CloseHandle(h);
-        return;
+        return false;
     }
+    if (allowForeground) {
+        ULONG pid = 0;
+        if (GetNamedPipeServerProcessId(h, &pid)) AllowSetForegroundWindow(pid);
+    }
+    bool sent = false;
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (ov.hEvent) {
-        if (!WriteFile(h, line.data(), static_cast<DWORD>(line.size()), nullptr, &ov) &&
-            GetLastError() == ERROR_IO_PENDING) {
+        if (WriteFile(h, line.data(), static_cast<DWORD>(line.size()), nullptr, &ov)) {
+            sent = true;
+        } else if (GetLastError() == ERROR_IO_PENDING) {
             // 管道緩衝區滿了（方倉助手卡住）：取消，不等。
             if (WaitForSingleObject(ov.hEvent, 0) != WAIT_OBJECT_0) CancelIoEx(h, &ov);
             DWORD n = 0;
-            GetOverlappedResult(h, &ov, &n, TRUE);  // 取消後立刻完成
+            sent = GetOverlappedResult(h, &ov, &n, TRUE) && n == line.size();  // 取消後立刻完成
         }
         CloseHandle(ov.hEvent);
     }
     CloseHandle(h);
+    return sent;
+}
+
+// 這個程式是不是商店程式（AppContainer）。
+bool InAppContainer() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD isAc = 0, len = 0;
+    const bool ok = GetTokenInformation(token, TokenIsAppContainer, &isAc, sizeof(isAc), &len) != 0;
+    CloseHandle(token);
+    return ok && isAc != 0;
+}
+
+// FangCang.exe：先找輸入法 DLL 旁邊（x64），再找 64 位元的 Program Files（x86 DLL 旁邊沒有）。
+std::wstring HelperPath() {
+    wchar_t path[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(g_hInst, path, ARRAYSIZE(path));
+    if (n > 0 && n < ARRAYSIZE(path)) {
+        std::wstring p(path, n);
+        p = p.substr(0, p.find_last_of(L'\\') + 1) + L"FangCang.exe";
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    wchar_t pf[MAX_PATH];
+    n = GetEnvironmentVariableW(L"ProgramW6432", pf, ARRAYSIZE(pf));
+    if (n == 0 || n >= ARRAYSIZE(pf)) return {};
+    std::wstring p = std::wstring(pf) + L"\\FangCang\\FangCang.exe";
+    return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES ? p : std::wstring();
 }
 
 const char* KindName(SpeechKind kind) {
@@ -116,6 +151,31 @@ const char* KindName(SpeechKind kind) {
 }
 
 }  // namespace
+
+void Speech::OpenHelper(bool speechSettings) noexcept {
+    if (SendLine(speechSettings ? "1\topen\tspeech" : "1\topen\tsettings", /*allowForeground=*/true)) return;
+    wchar_t custom[8];
+    if (GetEnvironmentVariableW(L"FANGCANG_SPEECH_PIPE", custom, ARRAYSIZE(custom)) > 0) return;  // 測試中不啟動
+    if (InAppContainer()) {
+        Log(L"商店程式裡不啟動方倉助手");
+        return;
+    }
+    const std::wstring exe = HelperPath();
+    if (exe.empty()) {
+        Log(L"找不到 FangCang.exe");
+        return;
+    }
+    std::wstring cmd = L"\"" + exe + L"\"" + (speechSettings ? L" --speech-settings" : L"");
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        Log(L"啟動方倉助手失敗");
+    }
+}
 
 std::wstring Speech::HanOnly(const std::wstring& text) {
     std::wstring out;

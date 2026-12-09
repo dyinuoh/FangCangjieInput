@@ -36,7 +36,7 @@ use crate::{grant_app_containers, settings, speech, speech_ui, system_dict_path,
 
 const CLASS: &str = "FangCangHelperWnd";
 const WM_TRAY: u32 = WM_APP + 1;
-/// 另一個實例要求顯示視窗。
+/// 另一個實例（或輸入法的右鍵選單）要求顯示視窗；wParam 為 1 時開發音設定。
 const WM_SHOW_MAIN: u32 = WM_APP + 2;
 const MERGE_TIMER: usize = 1;
 const MERGE_INTERVAL_MS: u32 = 3 * 60 * 1000;
@@ -821,7 +821,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_SHOW_MAIN => {
-            show_main(hwnd);
+            if wp == 1 {
+                speech_ui::show(hwnd);
+            } else {
+                show_main(hwnd);
+            }
             0
         }
         WM_CLOSE => {
@@ -858,6 +862,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+/// 從其他執行緒請主視窗顯示自己（`speech` 為真時開發音設定）。
+pub fn request_show(speech: bool) {
+    let class = w(CLASS);
+    // SAFETY: 找本程式的主視窗並投遞訊息，不等待。
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, WM_SHOW_MAIN, speech as usize, 0);
+        }
+    }
+}
+
 pub fn run(args: Args) -> i32 {
     // SAFETY: 以下都是一般的 Win32 呼叫，參數都有效。
     unsafe {
@@ -870,7 +886,7 @@ pub fn run(args: Args) -> i32 {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let other = FindWindowW(class.as_ptr(), null());
             if !other.is_null() && !args.background {
-                PostMessageW(other, WM_SHOW_MAIN, 0, 0);
+                PostMessageW(other, WM_SHOW_MAIN, args.speech_settings as usize, 0);
             }
             return 0;
         }
@@ -933,7 +949,9 @@ pub fn run(args: Args) -> i32 {
         SetTimer(hwnd, MERGE_TIMER, MERGE_INTERVAL_MS, None);
         // 打字時發音：接收輸入法送來的文字（沒開發音時輸入法不會送）。
         speech::start(system_dict_path(&args));
-        if !args.background {
+        if args.speech_settings {
+            speech_ui::show(hwnd);
+        } else if !args.background {
             ShowWindow(hwnd, SW_SHOW);
         }
 

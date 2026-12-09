@@ -173,7 +173,14 @@ fn serve(tx: Sender<Message>) {
         next = n;
         if connected {
             if let Some(msg) = read_message(cur).as_deref().and_then(speech_text::parse) {
-                if tx.send(msg).is_err() {
+                if msg.kind == speech_text::Kind::Open {
+                    // 輸入指示器的右鍵選單：請主視窗打開設定（不唸）。
+                    match msg.text.as_str() {
+                        "settings" => crate::ui::request_show(false),
+                        "speech" => crate::ui::request_show(true),
+                        _ => {}
+                    }
+                } else if tx.send(msg).is_err() {
                     return;
                 }
             }
