@@ -867,6 +867,11 @@ pub(crate) mod tests {
 
     /// 測試用的小詞庫：單字取自真實碼表，詞碼依規則一、二算出，頻率近似 phrase.occ。
     pub(crate) fn sample_dict() -> Dict {
+        sample_dict_ext(Vec::new())
+    }
+
+    /// 測試用的小詞庫，另加文字表（例如符號表）。
+    pub(crate) fn sample_dict_ext(extra: Vec<(u32, Vec<(String, u32)>)>) -> Dict {
         let c3 = vec![
             se("l", "中", 80888),
             se("yk", "文", 34721),
@@ -909,8 +914,10 @@ pub(crate) mod tests {
         let mut lex: Vec<(String, u32)> = c3.iter().map(|e| (e.text.clone(), e.freq)).collect();
         lex.extend(w1.iter().map(|e| (e.text.clone(), e.freq)));
         lex.extend([("台北".to_string(), 9797), ("台北市".to_string(), 3473), ("電影".to_string(), 8000)]);
+        let mut texts = vec![(LEXICON_ID, lex)];
+        texts.extend(extra);
         Dict::from_bytes(
-            &write(
+            &write_ext(
                 &[
                     (TableId::Cangjie3, c3),
                     (TableId::Cangjie5, c5),
@@ -919,7 +926,8 @@ pub(crate) mod tests {
                     (TableId::Quick3, q3),
                     (TableId::QuickWords3, qw3),
                 ],
-                &lex,
+                &texts,
+                0,
             )
             .unwrap(),
         )

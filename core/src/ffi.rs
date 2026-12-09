@@ -17,7 +17,7 @@ use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 5;
+pub const FC_ABI_VERSION: u32 = 6;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -34,6 +34,7 @@ pub const FC_KEY_PAGEDOWN: u32 = 12;
 pub const FC_KEY_HOME: u32 = 13;
 pub const FC_KEY_END: u32 = 14;
 pub const FC_KEY_DELETE: u32 = 15;
+pub const FC_KEY_TAB: u32 = 16;
 
 pub const FC_MOD_SHIFT: u32 = 1;
 pub const FC_MOD_CTRL: u32 = 2;
@@ -117,6 +118,7 @@ fn to_key_input(k: &FcKey) -> KeyInput {
         FC_KEY_HOME => Key::Home,
         FC_KEY_END => Key::End,
         FC_KEY_DELETE => Key::Delete,
+        FC_KEY_TAB => Key::Tab,
         _ => Key::Other,
     };
     KeyInput {
@@ -566,6 +568,51 @@ pub unsafe extern "C" fn fc_engine_select_candidate(engine: *mut FcEngine, index
 #[no_mangle]
 pub unsafe extern "C" fn fc_engine_set_highlight(engine: *mut FcEngine, index: usize) -> i32 {
     guard(0, || engine.as_mut().map_or(0, |e| e.0.set_highlight(index) as i32))
+}
+
+/// 符號表標頭：分頁名稱以 Tab 分隔（不在分頁畫面時是一個標題）；符號表沒開時為空字串。
+///
+/// # Safety
+/// 同 fc_engine_preedit。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_symbol_header(engine: *const FcEngine, buf: *mut u16, cap: usize) -> usize {
+    guard(0, || {
+        let Some(e) = engine.as_ref() else { return 0 };
+        let s = e.0.symbol_header().map(|(v, _)| v.join("\t")).unwrap_or_default();
+        write_utf16(&s, buf, cap)
+    })
+}
+
+/// 符號表標頭中目前的分頁；符號表沒開時為 -1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_symbol_tab(engine: *const FcEngine) -> i32 {
+    guard(-1, || engine.as_ref().and_then(|e| e.0.symbol_header()).map_or(-1, |(_, i)| i as i32))
+}
+
+/// 字型檢查：這段文字（UTF-16，len 個單位）系統字型畫得出來時回傳非 0。
+pub type FcRenderCheck = Option<unsafe extern "C" fn(ctx: *mut std::ffi::c_void, text: *const u16, len: usize) -> i32>;
+
+/// 設定字型檢查；符號表不列出檢查不通過的符號。check 為 NULL 時全部列出。
+///
+/// # Safety
+/// `check` 與 `ctx` 須在引擎釋放或改設之前保持有效；檢查會在處理按鍵的執行緒上呼叫。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_render_check(engine: *mut FcEngine, check: FcRenderCheck, ctx: *mut std::ffi::c_void) {
+    guard((), || {
+        let Some(e) = engine.as_mut() else { return };
+        let Some(f) = check else {
+            e.0.set_render_check(None);
+            return;
+        };
+        e.0.set_render_check(Some(Box::new(move |s: &str| {
+            let u: Vec<u16> = s.encode_utf16().collect();
+            // SAFETY: 呼叫端保證 f 與 ctx 有效。
+            unsafe { f(ctx, u.as_ptr(), u.len()) != 0 }
+        })));
+    })
 }
 
 #[cfg(test)]

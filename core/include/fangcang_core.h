@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 5u
+#define FC_ABI_VERSION 6u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -33,6 +33,7 @@ extern "C" {
 #define FC_KEY_HOME      13u
 #define FC_KEY_END       14u
 #define FC_KEY_DELETE    15u
+#define FC_KEY_TAB       16u
 
 #define FC_MOD_SHIFT 1u
 #define FC_MOD_CTRL  2u
@@ -151,6 +152,18 @@ size_t fc_engine_candidate_comment(const FcEngine *engine, size_t index, uint16_
 int32_t fc_engine_select_candidate(FcEngine *engine, size_t index);
 /* 把反白移到第 index 個候選；成功回傳 1。 */
 int32_t fc_engine_set_highlight(FcEngine *engine, size_t index);
+
+/* 符號表標頭：分頁名稱以 Tab（U+0009）分隔；不在分頁畫面時（搜尋、分類清單、區塊、變體）是一個標題。
+   符號表沒開時為空字串。 */
+size_t fc_engine_symbol_header(const FcEngine *engine, uint16_t *buf, size_t cap);
+/* 標頭中目前的分頁；符號表沒開時為 -1。 */
+int32_t fc_engine_symbol_tab(const FcEngine *engine);
+
+/* 字型檢查：這段文字（UTF-16，len 個單位）系統字型畫得出來時回傳非 0。 */
+typedef int32_t (*FcRenderCheck)(void *ctx, const uint16_t *text, size_t len);
+/* 設定字型檢查；符號表不列出檢查不通過的符號（碼位輸入除外）。check 為 NULL 時全部列出。
+   check 與 ctx 須在引擎釋放或改設之前保持有效；檢查在處理按鍵的執行緒上呼叫，結果由引擎快取。 */
+void fc_engine_set_render_check(FcEngine *engine, FcRenderCheck check, void *ctx);
 
 #ifdef __cplusplus
 }

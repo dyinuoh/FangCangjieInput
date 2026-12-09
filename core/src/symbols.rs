@@ -9,8 +9,11 @@
 //! | 40 [`LIST_ID`] | 分類代號（3 位十六進位）＋序號（4 位十六進位）＋符號 | 旗標（[`FLAG_EMOJI`]…） |
 //! | 41 [`ZH_ID`] | 符號＋Tab＋中文名稱，後接以 `|` 分隔的關鍵字 | 0 |
 //! | 42 [`EN_ID`] | 符號＋Tab＋英文名稱（小寫），後接以 `|` 分隔的關鍵字 | 0 |
-//! | 43 [`VAR_ID`] | 基本形＋Tab＋序號（2 位十六進位）＋變體 | 0 |
+//! | 43 [`VAR_ID`] | 基本形＋Tab＋序號（2 位十六進位）＋變體 | 旗標 |
 //! | 44 [`CAT_ID`] | 分類代號（3 位十六進位）＋分類名稱 | 分類種類（[`KIND_CURATED`]…） |
+//! | 45 [`PROBE_ID`] | emoji 版本×10（3 位十進位）＋該版本的一個單一碼位 emoji | 0 |
+//!
+//! 旗標的第 8～15 位元是 emoji 版本×10（E16.0 → 160）；文字服務用探測字判斷系統 emoji 字型支援到哪一版。
 //!
 //! 分類代號：0x001～0x00F 精選分類、0x010～0x01F emoji、0x100 起為 Unicode 區塊。
 
@@ -21,11 +24,17 @@ pub const ZH_ID: u32 = 41;
 pub const EN_ID: u32 = 42;
 pub const VAR_ID: u32 = 43;
 pub const CAT_ID: u32 = 44;
+pub const PROBE_ID: u32 = 45;
 
 /// 符號旗標：emoji（用彩色 emoji 字型繪製）。
 pub const FLAG_EMOJI: u32 = 1;
 /// 符號旗標：有膚色或方向變體。
 pub const FLAG_VARIANTS: u32 = 2;
+
+/// 旗標裡的 emoji 版本×10；不是 emoji 時為 0。
+pub fn emoji_version(flags: u32) -> u32 {
+    (flags >> 8) & 0xFF
+}
 
 /// 分類種類：精選分類。
 pub const KIND_CURATED: u32 = 0;
@@ -58,6 +67,19 @@ pub fn cat_key(cat: u16, name: &str) -> String {
 /// 變體表鍵：基本形＋Tab＋序號＋變體。
 pub fn var_key(base: &str, index: usize, variant: &str) -> String {
     format!("{base}\t{index:02x}{variant}")
+}
+
+/// 探測字表鍵：emoji 版本×10＋探測字。
+pub fn probe_key(version: u32, sym: &str) -> String {
+    format!("{version:03}{sym}")
+}
+
+/// emoji 各版本的探測字（版本×10、字），依版本排序。
+pub fn probes(dict: &Dict) -> Vec<(u32, &str)> {
+    dict.text_entries(PROBE_ID)
+        .into_iter()
+        .filter_map(|(k, _)| Some((k.get(..3)?.parse().ok()?, k.get(3..).filter(|s| !s.is_empty())?)))
+        .collect()
 }
 
 /// 名稱表鍵：符號＋Tab＋名稱與關鍵字（超過 255 位元組時截斷在字元邊界）。
@@ -133,14 +155,14 @@ pub fn en_name<'a>(dict: &'a Dict, sym: &str) -> Option<&'a str> {
     name_fields(dict, EN_ID, sym).map(|s| s.split(KEYWORD_SEP).next().unwrap_or(s))
 }
 
-/// emoji 的變體（膚色、方向），依序號排列；沒有變體時為空。
-pub fn variants<'a>(dict: &'a Dict, base: &str) -> Vec<&'a str> {
+/// emoji 的變體（膚色、方向）與旗標，依序號排列；沒有變體時為空。
+pub fn variants<'a>(dict: &'a Dict, base: &str) -> Vec<(&'a str, u32)> {
     if base.is_empty() {
         return Vec::new();
     }
     dict.text_prefix(VAR_ID, &format!("{base}\t"))
         .into_iter()
-        .filter_map(|(rest, _)| rest.get(2..).filter(|s| !s.is_empty()))
+        .filter_map(|(rest, f)| Some((rest.get(2..).filter(|s| !s.is_empty())?, f)))
         .collect()
 }
 
@@ -251,11 +273,12 @@ pub(crate) mod tests {
             (name_key("☃", "snowman", &[]), 0),
         ];
         let var = vec![
-            (var_key("👍", 0, "👍🏻"), 0),
-            (var_key("👍", 1, "👍🏼"), 0),
-            (var_key("👍", 2, "👍🏽"), 0),
+            (var_key("👍", 0, "👍🏻"), FLAG_EMOJI | 10 << 8),
+            (var_key("👍", 1, "👍🏼"), FLAG_EMOJI | 10 << 8),
+            (var_key("👍", 2, "👍🏽"), FLAG_EMOJI | 10 << 8),
         ];
-        vec![(LIST_ID, list), (ZH_ID, zh), (EN_ID, en), (VAR_ID, var), (CAT_ID, cats)]
+        let probes = vec![(probe_key(6, "👍"), 0), (probe_key(10, "😀"), 0)];
+        vec![(LIST_ID, list), (ZH_ID, zh), (EN_ID, en), (VAR_ID, var), (CAT_ID, cats), (PROBE_ID, probes)]
     }
 
     pub(crate) fn sample() -> Dict {
@@ -283,7 +306,10 @@ pub(crate) mod tests {
         assert_eq!(zh_name(&d, "，"), Some("全形逗號"));
         assert_eq!(zh_name(&d, "☃"), None);
         assert_eq!(en_name(&d, "☃"), Some("snowman"));
-        assert_eq!(variants(&d, "👍"), ["👍🏻", "👍🏼", "👍🏽"]);
+        let v: Vec<&str> = variants(&d, "👍").into_iter().map(|(s, _)| s).collect();
+        assert_eq!(v, ["👍🏻", "👍🏼", "👍🏽"]);
+        assert_eq!(emoji_version(variants(&d, "👍")[0].1), 10);
+        assert_eq!(probes(&d), [(6, "👍"), (10, "😀")]);
         assert!(variants(&d, "😀").is_empty());
         assert!(variants(&d, "").is_empty());
     }

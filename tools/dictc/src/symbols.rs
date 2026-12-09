@@ -76,6 +76,14 @@ pub(crate) struct EmojiEntry {
     pub group: String,
     pub seq: String,
     pub name: String,
+    /// emoji 版本 ×10（E16.0 → 160）。
+    pub version: u32,
+}
+
+impl EmojiEntry {
+    fn flags(&self) -> u32 {
+        FLAG_EMOJI | (self.version.min(255) << 8)
+    }
 }
 
 pub(crate) fn parse_emoji_test(text: &str) -> Vec<EmojiEntry> {
@@ -97,8 +105,14 @@ pub(crate) fn parse_emoji_test(text: &str) -> Vec<EmojiEntry> {
         let seq: Option<String> = cps.split_whitespace().map(|h| u32::from_str_radix(h, 16).ok().and_then(char::from_u32)).collect();
         let Some(seq) = seq else { continue };
         // 註解：「😀 E1.0 grinning face」。
-        let name = comment.trim().splitn(3, ' ').nth(2).unwrap_or("").trim().to_string();
-        out.push(EmojiEntry { group: group.clone(), seq, name });
+        let mut parts = comment.trim().splitn(3, ' ');
+        let version = parts
+            .nth(1)
+            .and_then(|v| v.strip_prefix('E'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(0, |v| (v * 10.0).round() as u32);
+        let name = parts.next().unwrap_or("").trim().to_string();
+        out.push(EmojiEntry { group: group.clone(), seq, name, version });
     }
     out
 }
@@ -226,7 +240,9 @@ pub(crate) struct Symbols {
     pub lists: Vec<(u16, String, u32)>,
     pub names_zh: BTreeMap<String, (String, Vec<String>)>,
     pub names_en: BTreeMap<String, (String, Vec<String>)>,
-    pub variants: Vec<(String, String)>,
+    pub variants: Vec<(String, String, u32)>,
+    /// 各 emoji 版本的探測字（該版本第一個單一碼位的 emoji），用來判斷系統 emoji 字型支援到哪一版。
+    pub probes: Vec<(u32, String)>,
 }
 
 pub(crate) struct Sources<'a> {
@@ -350,22 +366,28 @@ pub(crate) fn collect(src: &Sources) -> Result<Symbols> {
     let mut has_variants = HashSet::new();
     for e in emoji.iter().filter(|e| is_variant(&e.seq)) {
         if let Some(base) = base_of.get(&variant_key(&e.seq)) {
-            out.variants.push((base.clone(), e.seq.clone()));
+            out.variants.push((base.clone(), e.seq.clone(), e.flags()));
             has_variants.insert(base.clone());
         }
     }
-    let emoji_set: HashSet<&str> = emoji.iter().map(|e| e.seq.as_str()).collect();
+    let emoji_set: HashMap<&str, u32> = emoji.iter().map(|e| (e.seq.as_str(), e.flags())).collect();
+    for e in &emoji {
+        if e.seq.chars().count() == 1 && !out.probes.iter().any(|(v, _)| *v == e.version) {
+            out.probes.push((e.version, e.seq.clone()));
+        }
+    }
+    out.probes.sort();
     for &(group, id, name) in EMOJI_GROUPS {
         out.cats.push((id, KIND_EMOJI, name.to_string()));
         for e in emoji.iter().filter(|e| e.group == group && !is_variant(&e.seq)) {
-            let f = FLAG_EMOJI | if has_variants.contains(&e.seq) { FLAG_VARIANTS } else { 0 };
+            let f = e.flags() | if has_variants.contains(&e.seq) { FLAG_VARIANTS } else { 0 };
             out.lists.push((id, e.seq.clone(), f));
         }
     }
     // 精選分類裡本身就是完整 emoji 的字元（例如 😀）也標成 emoji。
     for (_, s, f) in out.lists.iter_mut() {
-        if emoji_set.contains(s.as_str()) {
-            *f |= FLAG_EMOJI;
+        if let Some(ef) = emoji_set.get(s.as_str()) {
+            *f |= ef;
         }
     }
 
@@ -389,7 +411,7 @@ pub(crate) fn collect(src: &Sources) -> Result<Symbols> {
         let zh = zh_blocks.get(name.as_str()).map_or(name.clone(), |s| s.to_string());
         out.cats.push((next, KIND_BLOCK, zh));
         for c in chars {
-            let f = if emoji_set.contains(c.as_str()) { FLAG_EMOJI } else { 0 };
+            let f = emoji_set.get(c.as_str()).copied().unwrap_or(0);
             out.lists.push((next, c, f));
         }
         next = next.checked_add(1).ok_or("區塊太多")?;
@@ -405,7 +427,7 @@ pub(crate) fn collect(src: &Sources) -> Result<Symbols> {
         parse_cldr_annotations(x, &mut en);
     }
     let mut all: Vec<&str> = out.lists.iter().map(|(_, s, _)| s.as_str()).collect();
-    all.extend(out.variants.iter().map(|(_, v)| v.as_str()));
+    all.extend(out.variants.iter().map(|(_, v, _)| v.as_str()));
     let emoji_names: HashMap<&str, &str> = emoji.iter().map(|e| (e.seq.as_str(), e.name.as_str())).collect();
     let manual = parse_manual_names(src.names_zh)?;
     let decomp = parse_decompositions(src.unicode_data);
@@ -490,8 +512,11 @@ pub(crate) fn to_tsv(s: &Symbols, header: &str) -> String {
         let kw: Vec<String> = k.iter().map(|x| clean(x)).collect();
         let _ = writeln!(t, "E\t{sym}\t{}\t{}", clean(n), kw.join("|"));
     }
-    for (b, v) in &s.variants {
-        let _ = writeln!(t, "V\t{b}\t{v}");
+    for (b, v, f) in &s.variants {
+        let _ = writeln!(t, "V\t{b}\t{v}\t{f}");
+    }
+    for (ver, c) in &s.probes {
+        let _ = writeln!(t, "P\t{ver}\t{c}");
     }
     t
 }
@@ -503,6 +528,7 @@ pub(crate) fn read_tsv(path: &str) -> Result<Vec<(u32, Vec<(String, u32)>)>> {
     let mut zh = Vec::new();
     let mut en = Vec::new();
     let mut var = Vec::new();
+    let mut probes = Vec::new();
     let mut counts: HashMap<u16, usize> = HashMap::new();
     let mut vcounts: HashMap<String, usize> = HashMap::new();
     for (i, line) in read_text(path)?.lines().enumerate() {
@@ -529,18 +555,22 @@ pub(crate) fn read_tsv(path: &str) -> Result<Vec<(u32, Vec<(String, u32)>)>> {
                 let k = sym::name_key(f[1], f[2], &kw);
                 if f[0] == "N" { zh.push((k, 0)) } else { en.push((k, 0)) }
             }
-            ("V", 3) => {
+            ("V", 4) => {
                 let n = vcounts.entry(f[1].to_string()).or_default();
                 if *n > 0xFF {
                     return Err(bad());
                 }
-                var.push((sym::var_key(f[1], *n, f[2]), 0));
+                var.push((sym::var_key(f[1], *n, f[2]), f[3].parse::<u32>().map_err(|_| bad())?));
                 *n += 1;
+            }
+            ("P", 3) => {
+                let v = f[1].parse::<u32>().map_err(|_| bad())?;
+                probes.push((sym::probe_key(v, f[2]), 0));
             }
             _ => return Err(bad()),
         }
     }
-    Ok(vec![(sym::LIST_ID, list), (sym::ZH_ID, zh), (sym::EN_ID, en), (sym::VAR_ID, var), (sym::CAT_ID, cats)])
+    Ok(vec![(sym::LIST_ID, list), (sym::ZH_ID, zh), (sym::EN_ID, en), (sym::VAR_ID, var), (sym::CAT_ID, cats), (sym::PROBE_ID, probes)])
 }
 
 fn read_opt(dir: &Path, name: &str) -> Result<String> {
@@ -684,12 +714,16 @@ mod tests {
         let in_cat = |id: u16| -> Vec<(&str, u32)> {
             s.lists.iter().filter(|l| l.0 == id).map(|l| (l.1.as_str(), l.2)).collect()
         };
-        assert_eq!(in_cat(0x10), [("😀", FLAG_EMOJI), ("❤️", FLAG_EMOJI)]);
-        assert_eq!(in_cat(0x11), [("👍", FLAG_EMOJI | FLAG_VARIANTS), ("🏃", FLAG_EMOJI | FLAG_VARIANTS)]);
+        assert_eq!(in_cat(0x10), [("😀", FLAG_EMOJI | 10 << 8), ("❤️", FLAG_EMOJI | 6 << 8)]);
+        assert_eq!(in_cat(0x11), [("👍", FLAG_EMOJI | FLAG_VARIANTS | 6 << 8), ("🏃", FLAG_EMOJI | FLAG_VARIANTS | 6 << 8)]);
         assert_eq!(
             s.variants,
-            [("👍".to_string(), "👍🏻".to_string()), ("🏃".to_string(), "🏃\u{200D}➡️".to_string())]
+            [
+                ("👍".to_string(), "👍🏻".to_string(), FLAG_EMOJI | 10 << 8),
+                ("🏃".to_string(), "🏃\u{200D}➡️".to_string(), FLAG_EMOJI | 151 << 8)
+            ]
         );
+        assert_eq!(s.probes, [(6, "👍".to_string()), (10, "😀".to_string())]);
         assert!(!s.lists.iter().any(|l| l.1 == "🏻"), "Component 不收");
     }
 
@@ -699,7 +733,7 @@ mod tests {
         let blocks: Vec<&str> = s.cats.iter().filter(|c| c.1 == KIND_BLOCK).map(|c| c.2.as_str()).collect();
         // 沒有符號的區塊（組合附加符號）不列。
         assert_eq!(blocks, ["Basic Latin", "箭頭", "Miscellaneous Symbols", "Miscellaneous Symbols and Pictographs", "Emoticons"]);
-        assert!(s.lists.iter().any(|l| l.0 >= FIRST_BLOCK_ID && l.1 == "😀" && l.2 == FLAG_EMOJI));
+        assert!(s.lists.iter().any(|l| l.0 >= FIRST_BLOCK_ID && l.1 == "😀" && l.2 == FLAG_EMOJI | 10 << 8));
         assert!(!s.lists.iter().any(|l| l.0 >= FIRST_BLOCK_ID && l.1 == "A"), "文字不收");
         assert_eq!(s.names_zh["❤️"], ("紅心".to_string(), vec!["愛心".to_string(), "心".to_string()]));
         assert_eq!(s.names_zh["→"].0, "右箭頭");
@@ -751,8 +785,9 @@ mod tests {
         let texts = read_tsv(&p.to_string_lossy()).unwrap();
         let bytes = fangcang_core::fcd::write_ext(&[], &texts, 0).unwrap();
         let d = fangcang_core::Dict::from_bytes(&bytes).unwrap();
-        assert_eq!(sym::category_symbols(&d, 0x11)[0], ("👍", FLAG_EMOJI | FLAG_VARIANTS));
-        assert_eq!(sym::variants(&d, "👍"), ["👍🏻"]);
+        assert_eq!(sym::category_symbols(&d, 0x11)[0], ("👍", FLAG_EMOJI | FLAG_VARIANTS | 6 << 8));
+        assert_eq!(sym::variants(&d, "👍"), [("👍🏻", FLAG_EMOJI | 10 << 8)]);
+        assert_eq!(sym::probes(&d), [(6, "👍"), (10, "😀")]);
         assert_eq!(sym::zh_name(&d, "❤️"), Some("紅心"));
         assert_eq!(sym::search_zh(&d, &["心"]), ["❤️"]);
         assert_eq!(sym::search_en(&d, "grin"), ["😀"]);

@@ -42,6 +42,11 @@ use crate::punct;
 use crate::radicals;
 use crate::wordcode::Rule;
 
+#[path = "sympanel.rs"]
+mod sympanel;
+pub use sympanel::{RenderCheck, MAX_RECENT};
+use sympanel::{SymAction, SymbolState};
+
 /// 倉頡碼（含萬用字元）的最大長度。
 pub const MAX_INPUT_LEN: usize = 5;
 /// 每頁候選數。
@@ -87,7 +92,8 @@ pub enum Key {
     PageDown,
     Home,
     End,
-    /// 其他任何鍵（Tab、F 鍵…）。
+    Tab,
+    /// 其他任何鍵（F 鍵…）。
     Other,
 }
 
@@ -178,10 +184,12 @@ pub enum CandidateKind {
     Word,
     /// 詞碼以輸入開頭的詞（前綴補全）。
     Completion,
-    /// 符號選單。
+    /// 符號表裡的符號；freq 欄放符號旗標（[`crate::symbols::FLAG_EMOJI`]…）。
     Symbol,
     /// 聯想詞。
     Association,
+    /// 符號表的分類清單或區塊清單中的一項（選了就切過去）。
+    Category,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,6 +274,8 @@ enum Action {
     MovePage(isize),
     HighlightTo(usize),
     OpenSymbols,
+    /// 符號表裡的動作。
+    Sym(SymAction),
     ClosePanel,
     CursorMove(isize),
     CursorTo(usize),
@@ -305,6 +315,8 @@ pub struct Engine {
     chain_broken: bool,
     /// 已送出、還在累積的連打字串（組字區關閉時跨多次送出）。
     run: String,
+    /// 符號表。
+    sym: SymbolState,
 }
 
 fn is_wildcard(c: char) -> bool {
@@ -361,6 +373,7 @@ impl Engine {
             last_insert_ms: 0,
             chain_broken: false,
             run: String::new(),
+            sym: SymbolState::default(),
         }
     }
 
@@ -613,7 +626,7 @@ impl Engine {
     /// 游標處正在打的部分：字根；符號選單開啟時為「符」。
     fn input_display(&self) -> String {
         if self.panel == Panel::Symbols && self.code.is_empty() {
-            "符".to_string()
+            self.symbol_input_display()
         } else {
             radicals::to_radicals(&self.code)
         }
@@ -696,6 +709,7 @@ impl Engine {
     pub fn candidate_comment(&self, index: usize) -> String {
         match self.candidates().get(index) {
             Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
+            Some(c) if self.panel == Panel::Symbols => self.symbol_comment(c),
             // 簡易模式：單字顯示完整倉頡碼的字根，方便學全碼。
             Some(c) if self.quick_active() && c.kind == CandidateKind::Char => {
                 let full = self.dict.codes_of(self.table, &c.text);
@@ -752,6 +766,9 @@ impl Engine {
     // ---- 候選 ----
 
     fn close_panel(&mut self) {
+        if self.panel == Panel::Symbols {
+            self.reset_symbols();
+        }
         self.panel = Panel::Closed;
         self.candidates.clear();
         self.highlight = 0;
@@ -1163,8 +1180,8 @@ impl Engine {
             }
         }
         match self.panel {
-            Panel::Symbols => self.decide_list(k, true),
-            Panel::Segment(_) => self.decide_list(k, false),
+            Panel::Symbols => self.decide_symbols(k),
+            Panel::Segment(_) => self.decide_list(k),
             _ if !self.code.is_empty() => self.decide_code(k),
             _ if !self.segments.is_empty() => self.decide_preedit(k),
             _ => self.decide_idle(k),
@@ -1172,7 +1189,7 @@ impl Engine {
     }
 
     /// 符號選單或改字清單開著。
-    fn decide_list(&self, k: &KeyInput, symbols: bool) -> Action {
+    fn decide_list(&self, k: &KeyInput) -> Action {
         let (start, len) = self.page();
         match k.key {
             Key::Char(c @ '1'..='9') => {
@@ -1186,7 +1203,7 @@ impl Engine {
             Key::Char('-') => Action::MovePage(-1),
             Key::Char('=') => Action::MovePage(1),
             // 改字時直接打碼：關掉清單，開始打新的字。
-            Key::Char(c) if !symbols && c.is_ascii_lowercase() => Action::AppendCode(c),
+            Key::Char(c) if c.is_ascii_lowercase() => Action::AppendCode(c),
             Key::Char(_) => Action::Ignore,
             Key::Space | Key::Enter => Action::Choose(self.highlight, true, None),
             Key::Escape | Key::Backspace => Action::ClosePanel,
@@ -1350,19 +1367,8 @@ impl Engine {
                     self.highlight = i;
                 }
             }
-            Action::OpenSymbols => {
-                self.panel = Panel::Symbols;
-                self.candidates = punct::SYMBOLS
-                    .iter()
-                    .map(|s| CandidateItem {
-                        text: s.to_string(),
-                        code: String::new(),
-                        kind: CandidateKind::Symbol,
-                        freq: 0,
-                    })
-                    .collect();
-                self.highlight = 0;
-            }
+            Action::OpenSymbols => self.open_symbols(),
+            Action::Sym(a) => self.apply_symbols(a),
             Action::ClosePanel => self.close_panel(),
             Action::CursorMove(d) => {
                 self.cursor = (self.cursor as isize + d).clamp(0, self.segments.len() as isize) as usize;
@@ -1448,6 +1454,8 @@ impl Engine {
                 }
             }
             Panel::Symbols => {
+                let Some(text) = self.pick_symbol_item(&cand) else { return };
+                let cand = CandidateItem { text, ..cand };
                 self.close_panel();
                 self.not_single();
                 if self.opts.preedit && !self.segments.is_empty() {
@@ -1688,17 +1696,187 @@ mod tests {
         assert_eq!(take(&mut e), "。");
         assert!(!e.is_composing());
         e.process_key(&KeyInput::ch('`'));
-        // 符號選單中字母不會開始組字。
+        // 符號表中字母是搜尋，不會開始組字；Esc 先清掉搜尋、再關閉。
         assert!(e.process_key(&KeyInput::ch('a')));
         assert_eq!(e.code(), "");
+        assert_eq!(e.preedit(), "符日");
+        key(&mut e, Key::Escape);
+        assert!(e.is_composing());
+        assert_eq!(e.preedit(), "符");
         key(&mut e, Key::Escape);
         assert!(!e.is_composing());
         e.process_key(&KeyInput::ch('`'));
         key(&mut e, Key::Backspace);
         assert!(!e.is_composing());
+        // 剛選過的「。」排到最前面。
         e.process_key(&KeyInput::ch('`'));
         key(&mut e, Key::Enter);
-        assert_eq!(take(&mut e), "，");
+        assert_eq!(take(&mut e), "。");
+        assert_eq!(e.recent_symbols(), ["。"]);
+    }
+
+    fn sym_engine() -> Engine {
+        use crate::symbols as sym;
+        let mut texts = sym::tests::sample_texts();
+        for (id, v) in texts.iter_mut() {
+            if *id == sym::ZH_ID {
+                v.push((sym::name_key("🀄", "紅中", &["麻將", "中"]), 0));
+            }
+            if *id == sym::LIST_ID {
+                v.push((sym::list_key(0x100, 1, "🀄"), 0));
+            }
+        }
+        let mut e = Engine::new(Arc::new(crate::fcd::tests::sample_dict_ext(texts)));
+        e.set_options(Options { preedit: false, association: false, ..Options::default() });
+        e
+    }
+
+    fn shift(k: Key) -> KeyInput {
+        KeyInput { key: k, shift: true, ctrl: false, alt: false }
+    }
+
+    #[test]
+    fn symbol_tabs_and_blocks() {
+        let mut e = sym_engine();
+        e.process_key(&KeyInput::ch('`'));
+        let (tabs, i) = e.symbol_header().unwrap();
+        assert_eq!(tabs, ["最近使用", "標點", "幾何與圖形", "笑臉與情感", "人物與身體", "所有符號"]);
+        assert_eq!(i, 0);
+        assert!(key(&mut e, Key::Tab));
+        assert_eq!(e.symbol_header().unwrap().1, 1);
+        assert_eq!(texts(&e), ["，", "、", "……"]);
+        assert_eq!(e.candidate_comment(0), "全形逗號");
+        // Shift+Tab 兩次：循環到最後的「所有符號」，列出區塊。
+        e.process_key(&shift(Key::Tab));
+        e.process_key(&shift(Key::Tab));
+        assert_eq!(e.symbol_header().unwrap().1, 5);
+        assert_eq!(texts(&e), ["雜項符號"]);
+        assert_eq!(e.candidates()[0].kind, CandidateKind::Category);
+        key(&mut e, Key::Enter);
+        assert_eq!(e.symbol_header().unwrap().0, ["所有符號：雜項符號"]);
+        assert_eq!(texts(&e), ["☃", "🀄"]);
+        assert_eq!(e.candidate_comment(0), "snowman", "沒有中文名稱時用英文");
+        key(&mut e, Key::Backspace);
+        assert_eq!(texts(&e), ["雜項符號"]);
+        key(&mut e, Key::Escape);
+        assert!(!e.is_composing());
+        assert_eq!(take(&mut e), "");
+    }
+
+    #[test]
+    fn symbol_category_list() {
+        let mut e = sym_engine();
+        e.process_key(&KeyInput::ch('`'));
+        e.process_key(&KeyInput::ch('`'));
+        assert_eq!(e.symbol_header().unwrap().0, ["全部分類"]);
+        assert_eq!(e.candidates().len(), 6);
+        e.process_key(&KeyInput::ch('3'));
+        assert_eq!(e.symbol_header().unwrap().1, 2);
+        assert_eq!(texts(&e), ["♥", "○"]);
+        e.process_key(&KeyInput::ch('2'));
+        assert_eq!(take(&mut e), "○");
+    }
+
+    #[test]
+    fn symbol_search_by_cangjie_and_english() {
+        let mut e = sym_engine();
+        e.process_key(&KeyInput::ch('`'));
+        // l → 中 → 名稱或關鍵字有「中」的符號。
+        e.process_key(&KeyInput::ch('l'));
+        assert_eq!(e.preedit(), "符中");
+        assert_eq!(texts(&e), ["🀄"]);
+        assert_eq!(e.symbol_header().unwrap().0, ["搜尋"]);
+        key(&mut e, Key::Backspace);
+        assert_eq!(e.preedit(), "符");
+        assert_eq!(e.symbol_header().unwrap().0.len(), 6);
+        // 英文搜尋。
+        e.process_key(&KeyInput::ch('\''));
+        type_str(&mut e, "heart");
+        assert_eq!(e.preedit(), "符'heart");
+        assert_eq!(texts(&e), ["♥", "❤️"]);
+        assert!(key(&mut e, Key::Space));
+        type_str(&mut e, "red");
+        assert_eq!(texts(&e), ["❤️"]);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "❤️");
+        // 用過的排前面。
+        e.process_key(&KeyInput::ch('`'));
+        e.process_key(&KeyInput::ch('\''));
+        type_str(&mut e, "heart");
+        assert_eq!(texts(&e), ["❤️", "♥"]);
+    }
+
+    #[test]
+    fn symbol_code_point_input() {
+        let mut e = sym_engine();
+        e.process_key(&KeyInput::ch('`'));
+        assert!(e.process_key(&KeyInput::shifted('U')));
+        type_str(&mut e, "2603");
+        assert_eq!(e.preedit(), "符U+2603");
+        assert_eq!(texts(&e), ["☃"]);
+        assert_eq!(e.candidate_comment(0), "U+2603 snowman");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "☃");
+        // 不是有效碼位時沒有候選；字母 g 以後不是十六進位，不吃。
+        e.process_key(&KeyInput::ch('`'));
+        e.process_key(&KeyInput::shifted('U'));
+        type_str(&mut e, "d800");
+        assert!(e.candidates().is_empty());
+        assert!(e.process_key(&KeyInput::ch('g')));
+        assert_eq!(e.preedit(), "符U+D800");
+    }
+
+    #[test]
+    fn emoji_variants() {
+        let mut e = sym_engine();
+        e.process_key(&KeyInput::ch('`'));
+        for _ in 0..4 {
+            key(&mut e, Key::Tab);
+        }
+        assert_eq!(texts(&e), ["👍"]);
+        assert_eq!(e.candidate_comment(0), "讚　→ 膚色");
+        key(&mut e, Key::Right);
+        assert_eq!(texts(&e), ["👍", "👍🏻", "👍🏼", "👍🏽"]);
+        assert_eq!(e.symbol_header().unwrap().0, ["👍 的變體"]);
+        assert_eq!(e.candidate_comment(0), "讚");
+        key(&mut e, Key::Left);
+        assert_eq!(texts(&e), ["👍"]);
+        key(&mut e, Key::Right);
+        e.process_key(&KeyInput::ch('3'));
+        assert_eq!(take(&mut e), "👍🏼");
+    }
+
+    #[test]
+    fn newer_emoji_hidden_when_font_is_old() {
+        let mut e = sym_engine();
+        // 字型畫得出 0.6 版的探測字、畫不出 1.0 版的：1.0 版的膚色變體不列。
+        e.set_render_check(Some(Box::new(|s: &str| s != "😀")));
+        e.process_key(&KeyInput::ch('`'));
+        for _ in 0..4 {
+            key(&mut e, Key::Tab);
+        }
+        key(&mut e, Key::Right);
+        assert_eq!(texts(&e), ["👍"]);
+    }
+
+    #[test]
+    fn unrenderable_symbols_are_hidden() {
+        let mut e = sym_engine();
+        e.set_render_check(Some(Box::new(|s: &str| s != "○" && s != "☃" && s != "🀄")));
+        e.process_key(&KeyInput::ch('`'));
+        key(&mut e, Key::Tab);
+        key(&mut e, Key::Tab);
+        assert_eq!(texts(&e), ["♥"]);
+        // 整個區塊都畫不出來：「所有符號」裡不列這個區塊。
+        for _ in 0..3 {
+            key(&mut e, Key::Tab);
+        }
+        assert!(e.candidates().is_empty());
+        // 碼位輸入照列，頁尾提示。
+        e.process_key(&KeyInput::shifted('U'));
+        type_str(&mut e, "25cb");
+        assert_eq!(texts(&e), ["○"]);
+        assert!(e.candidate_comment(0).ends_with("（系統字型無法顯示）"));
     }
 
     #[test]
