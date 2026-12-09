@@ -30,7 +30,8 @@ HANDLE g_dictMapping = nullptr;
 const void* g_dictView = nullptr;
 
 FcDict* LoadDictFromFile(const std::wstring& file) {
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+    // FILE_SHARE_DELETE：讓安裝程式更新時能把使用中的詞庫改名。
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         LogF(L"無法開啟詞庫 %s（錯誤 %lu）", file.c_str(), GetLastError());

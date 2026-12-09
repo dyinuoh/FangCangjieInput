@@ -13,6 +13,9 @@
     <CoreLibDir>$(RepoRoot)target\$(RustTarget)\release\</CoreLibDir>
     <OutDir>$(RepoRoot)build\$(PlatformDir)\$(Configuration)\</OutDir>
     <IntDir>$(RepoRoot)build\obj\$(ProjectName)\$(PlatformDir)\$(Configuration)\</IntDir>
+    <!-- 版本號唯一的來源：Cargo.toml 的 [workspace.package] version。 -->
+    <FangCangVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(RepoRoot)Cargo.toml')), 'version = "(\d+\.\d+\.\d+)"').Groups[1].Value)</FangCangVersion>
+    <FangCangVersionComma>$(FangCangVersion.Replace('.', ','))</FangCangVersionComma>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -27,6 +30,9 @@
       <!-- 與 Rust 的 crt-static 一致：靜態 C runtime，不依賴 VC++ 可轉散發套件。 -->
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
     </ClCompile>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
@@ -50,6 +56,14 @@
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
   </ItemDefinitionGroup>
+
+  <!-- 由 Cargo.toml 的版本號產生 fc_version.h（資源檔的版本資訊用）。 -->
+  <Target Name="GenerateFangCangVersion" BeforeTargets="ResourceCompile;ClCompile">
+    <Error Condition="'$(FangCangVersion)'==''" Text="無法從 Cargo.toml 讀出版本號" />
+    <MakeDir Directories="$(IntDir)" />
+    <WriteLinesToFile File="$(IntDir)fc_version.h" Overwrite="true" WriteOnlyWhenDifferent="true"
+      Lines="// 由 Common.props 產生，請勿編輯。;#define FC_VERSION_COMMA $(FangCangVersionComma),0;#define FC_VERSION_STR &quot;$(FangCangVersion)&quot;" />
+  </Target>
 
   <!-- 建置 C++ 前先以 cargo 建出對應架構的 fangcang_core.lib。 -->
   <Target Name="BuildFangCangCore" BeforeTargets="ClCompile" Condition="'$(SkipCargo)'!='true'">

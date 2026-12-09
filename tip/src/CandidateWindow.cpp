@@ -194,6 +194,11 @@ bool CandidateWindow::EnsureWindow(HWND owner) {
 }
 
 void CandidateWindow::LoadTheme() {
+    // 設定 > 協助工具 > 文字大小（100%～225%）。
+    DWORD textScale = 100;
+    ReadDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", &textScale);
+    textScale_ = std::clamp(static_cast<float>(textScale), 100.0f, 225.0f) / 100.0f;
+
     HIGHCONTRASTW hc{sizeof(hc)};
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON)) {
         theme_.highContrast = true;
@@ -244,13 +249,13 @@ bool CandidateWindow::EnsureDeviceResources() {
     if (!dwrite_ && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                                reinterpret_cast<IUnknown**>(dwrite_.GetAddressOf()))))
         return false;
-    if (formatScale_ != scale_) {
+    if (formatScale_ != scale_ * textScale_) {
         textFormat_.Reset();
         labelFormat_.Reset();
         footerFormat_.Reset();
         auto make = [&](const wchar_t* family, float size, IDWriteTextFormat** out) {
             return dwrite_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-                                             DWRITE_FONT_STRETCH_NORMAL, size * scale_, L"zh-TW", out);
+                                             DWRITE_FONT_STRETCH_NORMAL, size * scale_ * textScale_, L"zh-TW", out);
         };
         if (FAILED(make(L"Microsoft JhengHei UI", kTextSize, &textFormat_)) ||
             FAILED(make(L"Segoe UI", kLabelSize, &labelFormat_)) ||
@@ -258,7 +263,7 @@ bool CandidateWindow::EnsureDeviceResources() {
             return false;
         for (auto* f : {textFormat_.Get(), labelFormat_.Get(), footerFormat_.Get()})
             f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        formatScale_ = scale_;
+        formatScale_ = scale_ * textScale_;
     }
     if (!target_ && hwnd_) {
         // 以 96 DPI 建立：1 DIP = 1 像素，縮放由版面自己乘 scale_。

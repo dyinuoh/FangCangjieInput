@@ -6,12 +6,16 @@
 //!   FangCang.exe                 開啟視窗（已在執行時叫出原本的視窗）
 //!   FangCang.exe --background    只放在通知區域（開機啟動用）
 //!   FangCang.exe --merge         合併一次學習記錄並產生快照後結束（結束代碼 0 = 成功）
+//!   FangCang.exe --setup [--add-tip]  安裝程式用：開機啟動、建立使用者資料夾，並可加入輸入法清單
+//!   FangCang.exe --cleanup       移除程式用：取消開機啟動、從輸入法清單移除
 //!   --user-dir <資料夾>          使用者資料夾（預設 %LOCALAPPDATA%\FangCang）
 //!   --system <system.fcd>        系統詞庫（預設為程式旁的 data\system.fcd）
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod setup;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
@@ -24,6 +28,9 @@ use std::path::PathBuf;
 pub struct Args {
     pub merge: bool,
     pub background: bool,
+    pub setup: bool,
+    pub add_tip: bool,
+    pub cleanup: bool,
     pub user_dir: Option<PathBuf>,
     pub system: Option<PathBuf>,
 }
@@ -35,6 +42,9 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--merge" => a.merge = true,
             "--background" => a.background = true,
+            "--setup" => a.setup = true,
+            "--add-tip" => a.add_tip = true,
+            "--cleanup" => a.cleanup = true,
             "--user-dir" => a.user_dir = it.next().map(PathBuf::from),
             "--system" => a.system = it.next().map(PathBuf::from),
             _ => {}
@@ -103,6 +113,14 @@ fn main() {
     let args = parse_args();
     if args.merge {
         std::process::exit(run_merge(&args));
+    }
+    #[cfg(windows)]
+    if args.setup {
+        std::process::exit(setup::setup(args.add_tip, &user_dir(&args)));
+    }
+    #[cfg(windows)]
+    if args.cleanup {
+        std::process::exit(setup::cleanup());
     }
     #[cfg(windows)]
     std::process::exit(ui::run(args));

@@ -3,7 +3,25 @@
 Windows 11 上的 TSF 倉頡輸入法：以倉頡碼取字，再像新注音一樣在組字區選詞、改字、聯想，並從使用者的選擇學習。
 授權 GPL-3.0-or-later。設計見 [技術設計](docs/方倉輸入法-技術設計-v0.1.md) 與 [選詞系統設計](docs/design/選詞系統設計-v0.1.md)。
 
-## 目前進度：M3 自動學習＋補完項目
+## 下載與安裝
+
+從 [Releases](https://github.com/dyinuoh/FangCangjieInput/releases) 下載 `FangCang-Setup-<版本>.exe`。
+安裝檔目前沒有程式碼簽章，Windows 可能顯示 SmartScreen 警告；請先以 `.sha256` 檔核對。
+詳見 [下載與安裝](docs/release/下載與安裝.md)（含隱私說明）與 [簽章政策](docs/release/簽章政策.md)。
+
+## 無障礙
+
+- 候選視窗支援 UI Automation（AutomationId `IME_Candidate_Window`，名稱為反白字、位置與字根）與 IME WinEvent，
+  朗讀程式可以讀出候選；也支援 UILess 模式。
+- 跟隨淺色／深色、高對比主題與各螢幕 DPI；候選字大小跟著「設定 > 協助工具 > 文字大小」放大。
+- 全部操作都可以只用鍵盤（見下方按鍵表）；方倉助手的控制項都有標籤、可用 Tab 移動。
+
+## 目前進度：M4 公開發佈準備中
+
+- 版本號唯一來源是 `Cargo.toml` 的 `[workspace.package] version`，DLL 的版本資訊由它產生。
+- 安裝程式 `installer/FangCang.iss`（Inno Setup）：安裝、更新時把使用中的舊檔改名、移除。
+- GitHub Actions：每次推送建置與測試；推送 `v*` 標籤時編譯安裝程式與 SHA-256，建立草稿版本。
+
 
 M4（公開發佈）之前補上的項目：
 
@@ -127,7 +145,9 @@ tools/dictc/    詞庫編譯工具：碼表與詞表文字檔 → system.fcd；�
 data/           碼表、詞表文字檔與資料授權（LICENSES.md）
 tip/            C++ TSF 文字服務 DLL（FangCang.Tip.vcxproj）與整合測試（FangCang.Tests.vcxproj）
 helper/         方倉助手 FangCang.exe（Rust + Win32）：合併學習記錄、設定與使用者詞畫面
-installer/      開發用安裝、移除腳本
+installer/      安裝程式（FangCang.iss、build-installer.ps1）與開發用安裝、移除腳本
+docs/release/   使用說明、下載與安裝、簽章政策
+.github/        GitHub Actions 建置流程
 build.ps1       一鍵建置與測試
 ```
 
@@ -150,6 +170,18 @@ build.ps1       一鍵建置與測試
 方倉助手只建 x64 版（Win11 沒有 32 位元版，ARM64 可以執行 x64 程式）。
 
 DLL 與 Rust 引擎都靜態連結 C runtime，不依賴 VC++ 可轉散發套件。
+
+### 安裝程式
+
+需要 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 以上。
+
+```powershell
+./build.ps1
+./installer/build-installer.ps1
+```
+
+輸出 `build\installer\FangCang-Setup-<版本>.exe` 與 `.sha256`。發佈新版：改 `Cargo.toml` 的版本號、提交，
+推送 `v<版本>` 標籤，GitHub Actions 會建立草稿版本，檢查後再發佈。
 
 ## 在本機試用（需要系統管理員）
 

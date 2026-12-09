@@ -96,6 +96,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> textFormat_, labelFormat_, footerFormat_;
     float formatScale_ = 0.0f;
+    float textScale_ = 1.0f;  // 協助工具的文字大小
 
     CandidateUia* uia_ = nullptr;
 };

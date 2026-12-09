@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# 建置與測試；推送 v* 標籤時另外編譯安裝程式，建立草稿版本（Release），由維護者檢查後手動發佈。
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 工具鏈
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc
+
+      - name: 建置與測試（x64、x86）
+        shell: pwsh
+        run: ./build.ps1 -Platforms x64, x86
+
+      - name: 安裝 Inno Setup
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: 編譯安裝程式
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch 'version = "(\d+\.\d+\.\d+)"' -or $Matches[1] -ne $tag) {
+            throw "標籤 v$tag 與 Cargo.toml 的版本 $($Matches[1]) 不同"
+          }
+          ./installer/build-installer.ps1
+
+      - name: 上傳建置結果
+        uses: actions/upload-artifact@v4
+        with:
+          name: FangCang-${{ github.sha }}
+          path: |
+            build/x64/Release/FangCang.dll
+            build/x64/Release/FangCang.exe
+            build/x86/Release/FangCang.dll
+            build/data/system.fcd
+            build/installer/*
+          if-no-files-found: warn
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FangCang-${{ github.sha }}
+          path: dist
+      - name: 建立草稿版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create '${{ github.ref_name }}' dist/installer/* \
+            --repo '${{ github.repository }}' --draft --verify-tag \
+            --title "方倉輸入法 ${{ github.ref_name }}" \
+            --notes "安裝檔未經程式碼簽章，下載後 Windows 可能顯示 SmartScreen 警告，說明見 docs/release/下載與安裝.md。請以 .sha256 檔核對安裝檔。"
