@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
 use fangcang_core::Dict;
+use fangcang_helper::panel_msg;
 use fangcang_helper::speech_text::{self, Kind, Learn, Message};
 use windows::core::HSTRING;
 use windows::Media::SpeechSynthesis::{SpeechSynthesizer, VoiceInformation};
@@ -28,7 +29,7 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
+use windows_sys::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -40,7 +41,7 @@ use crate::settings;
 use crate::win::w;
 
 /// 一則訊息最多幾個位元組（超過的整則丟掉）。
-const MAX_MESSAGE: usize = 2048;
+const MAX_MESSAGE: usize = 16384;
 
 /// 管道名稱：`\\.\pipe\FangCangSpeech-<工作階段>`。輸入法 DLL 用同樣的規則。
 /// 環境變數 FANGCANG_SPEECH_PIPE 可以換掉（測試用）。
@@ -86,11 +87,11 @@ fn user_sid() -> Option<String> {
 
 /// 管道的安全描述元（SDDL）：
 /// - 目前使用者與 SYSTEM：完全控制（方倉助手要能建立更多管道實例）。
-/// - ALL APPLICATION PACKAGES（AC）：只能寫資料（FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE），
-///   不能建立管道實例，避免商店程式冒充伺服器。
+/// - ALL APPLICATION PACKAGES（AC）：只能讀寫資料（FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+///   SYNCHRONIZE；讀是為了收符號面板送回的符號），不能建立管道實例，避免商店程式冒充伺服器。
 /// - 低完整性標籤：讓 AppContainer（低完整性）可以寫入。
 fn pipe_sddl(user: &str) -> String {
-    format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;0x100082;;;AC)S:(ML;;NW;;;LW)")
+    format!("D:P(A;;GA;;;{user})(A;;GA;;;SY)(A;;0x100083;;;AC)S:(ML;;NW;;;LW)")
 }
 
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
@@ -123,7 +124,7 @@ fn create_instance(name: &[u16], sd: &SecurityDescriptor, first: bool) -> Option
         bInheritHandle: 0,
     };
     // 第一個實例要求名稱沒被別人先建立（避免有程式搶先建立同名管道來收打字內容）。
-    let open = PIPE_ACCESS_INBOUND | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    let open = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: 參數有效。
     let h = unsafe {
         CreateNamedPipeW(
@@ -131,7 +132,7 @@ fn create_instance(name: &[u16], sd: &SecurityDescriptor, first: bool) -> Option
             open,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            0,
+            4096,
             MAX_MESSAGE as u32,
             0,
             &sa,
@@ -173,7 +174,15 @@ fn serve(tx: Sender<Message>) {
         next = n;
         if connected {
             if let Some(msg) = read_message(cur).as_deref().and_then(speech_text::parse) {
-                if msg.kind == speech_text::Kind::Open {
+                if msg.kind == speech_text::Kind::Panel {
+                    // 符號面板：連線留著，之後從這裡把符號送回輸入法。
+                    if let Some(rect) = panel_msg::parse_rect(&msg.text) {
+                        crate::panel::attach(cur, rect);
+                        continue;
+                    }
+                } else if msg.kind == speech_text::Kind::SymState {
+                    crate::panel::set_state(panel_msg::parse_state(&msg.text));
+                } else if msg.kind == speech_text::Kind::Open {
                     // 輸入指示器的右鍵選單：請主視窗打開設定（不唸）。
                     match msg.text.as_str() {
                         "settings" => crate::ui::request_show(false),

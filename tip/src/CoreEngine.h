@@ -75,6 +75,10 @@ public:
     int AddWord(const std::wstring& text) noexcept;
 
     CandidateSnapshot Candidates() const;
+    // 符號表開著。
+    bool InSymbols() const noexcept;
+    // 方倉助手的符號面板送來的符號：記成最近使用並送出（之後照常 TakeCommit）。
+    bool InsertSymbol(const std::wstring& text) noexcept;
     bool SelectCandidate(size_t index) noexcept;
     bool SetHighlight(size_t index) noexcept;
 

@@ -17,7 +17,7 @@ use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 6;
+pub const FC_ABI_VERSION: u32 = 7;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -612,6 +612,23 @@ pub unsafe extern "C" fn fc_engine_set_render_check(engine: *mut FcEngine, check
             // SAFETY: 呼叫端保證 f 與 ctx 有效。
             unsafe { f(ctx, u.as_ptr(), u.len()) != 0 }
         })));
+    })
+}
+
+/// 方倉助手的符號面板送來的符號（UTF-16，len 個單位）：記成最近使用並送出。成功時回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL；`text` 須指向至少 `len` 個 u16。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_insert_symbol(engine: *mut FcEngine, text: *const u16, len: usize) -> i32 {
+    guard(0, || {
+        let Some(e) = engine.as_mut() else { return 0 };
+        if text.is_null() || len == 0 {
+            return 0;
+        }
+        // SAFETY: 呼叫端保證 text 指向 len 個 u16。
+        let Ok(s) = String::from_utf16(std::slice::from_raw_parts(text, len)) else { return 0 };
+        i32::from(e.0.insert_symbol(&s))
     })
 }
 

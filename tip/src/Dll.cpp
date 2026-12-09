@@ -80,6 +80,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         if (!reserved) {
             fc::CoreEngine::ReleaseSharedDict();
             fc::CandidateWindow::UnregisterClass();
+            fc::SymbolPanel::UnregisterClass();
         }
         break;
     }

@@ -33,12 +33,13 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::{format_clock, format_date, from_wide, w};
-use crate::{grant_app_containers, settings, speech, speech_ui, system_dict_path, user_dir, Args};
+use crate::{grant_app_containers, panel_ui, settings, speech, speech_ui, system_dict_path, user_dir, Args};
 
 const CLASS: &str = "FangCangHelperWnd";
 const WM_TRAY: u32 = WM_APP + 1;
 /// 另一個實例（或輸入法的右鍵選單）要求顯示視窗；wParam 為 1 時開發音設定。
 const WM_SHOW_MAIN: u32 = WM_APP + 2;
+const WM_PANEL: u32 = WM_APP + 3;
 const MERGE_TIMER: usize = 1;
 const MERGE_INTERVAL_MS: u32 = 3 * 60 * 1000;
 
@@ -880,6 +881,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        WM_PANEL => {
+            if wp == 1 {
+                panel_ui::refresh();
+            } else {
+                panel_ui::open();
+            }
+            0
+        }
         WM_SHOW_MAIN => {
             if wp == 1 {
                 speech_ui::show(hwnd);
@@ -923,6 +932,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// 從其他執行緒請主視窗顯示自己（`speech` 為真時開發音設定）。
+/// 請主視窗開符號面板（管道執行緒呼叫）。
+pub fn request_panel() {
+    post_to_main(WM_PANEL, 0);
+}
+
+/// 請主視窗更新符號面板的內容（管道執行緒呼叫）。
+pub fn request_panel_refresh() {
+    post_to_main(WM_PANEL, 1);
+}
+
+fn post_to_main(msg: u32, wp: WPARAM) {
+    let class = w(CLASS);
+    // SAFETY: 找本程式的主視窗並投遞訊息，不等待。
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, msg, wp, 0);
+        }
+    }
+}
+
 pub fn request_show(speech: bool) {
     let class = w(CLASS);
     // SAFETY: 找本程式的主視窗並投遞訊息，不等待。

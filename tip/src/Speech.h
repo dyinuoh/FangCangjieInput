@@ -21,6 +21,17 @@ struct SpeechOptions {
     DWORD hotkey = 1;              // SpeechHotkey：0 不使用、1 Ctrl+Alt+'、2 Ctrl+Alt+;、3 Ctrl+Alt+/、4 Ctrl+Shift+F12
 };
 
+// ---- 與方倉助手之間的具名管道（發音與符號面板共用） ----
+
+// 管道名稱：\\.\pipe\FangCangSpeech-<工作階段>；環境變數 FANGCANG_SPEECH_PIPE 可以換掉（整合測試用）。
+void HelperPipeName(wchar_t* name, size_t cap);
+// 管道的另一端是不是方倉助手（查不到時放行）。
+bool HelperServerLooksRight(HANDLE pipe);
+// 送一則訊息（UTF-8，一行）：連得上就寫，寫不完就取消；絕不等待方倉助手。送出時回傳 true。
+bool SendHelperLine(const std::string& line, bool allowForeground = false) noexcept;
+std::string ToUtf8(const std::wstring& s);
+std::wstring FromUtf8(const std::string& s);
+
 class Speech {
 public:
     // 從 HKCU\Software\FangCang（或 FANGCANG_OPTIONS_KEY）重新讀選項；取得焦點時呼叫。

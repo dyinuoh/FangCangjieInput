@@ -1869,6 +1869,29 @@ mod tests {
     }
 
     #[test]
+    fn symbols_from_the_helper_panel() {
+        let mut e = sym_engine();
+        // 符號表開著時：收起來、送出、記成最近使用。
+        e.process_key(&KeyInput::ch('`'));
+        assert!(e.insert_symbol("☃"));
+        assert_eq!(take(&mut e), "☃");
+        assert!(!e.is_composing());
+        assert_eq!(journal_kinds(&mut e), ["s ☃"]);
+        assert_eq!(e.recent_symbols(), ["☃"]);
+        // 不合格的字串不收。
+        assert!(!e.insert_symbol(""));
+        assert!(!e.insert_symbol("a\u{7}"));
+        // 開著組字區且裡面有字：放進組字區。
+        e.set_options(Options { preedit: true, association: false, ..Options::default() });
+        type_str(&mut e, "hqi");
+        e.process_key(&KeyInput::plain(Key::Space));
+        assert!(e.insert_symbol("♥"));
+        assert_eq!(take(&mut e), "");
+        e.process_key(&KeyInput::plain(Key::Enter));
+        assert_eq!(take(&mut e), "我♥");
+    }
+
+    #[test]
     fn emoji_variants() {
         let mut e = sym_engine();
         e.process_key(&KeyInput::ch('`'));

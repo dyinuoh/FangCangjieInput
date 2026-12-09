@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 6u
+#define FC_ABI_VERSION 7u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -164,6 +164,9 @@ typedef int32_t (*FcRenderCheck)(void *ctx, const uint16_t *text, size_t len);
 /* 設定字型檢查；符號表不列出檢查不通過的符號（碼位輸入除外）。check 為 NULL 時全部列出。
    check 與 ctx 須在引擎釋放或改設之前保持有效；檢查在處理按鍵的執行緒上呼叫，結果由引擎快取。 */
 void fc_engine_set_render_check(FcEngine *engine, FcRenderCheck check, void *ctx);
+
+/* 方倉助手的符號面板送來的符號（UTF-16，len 個單位）：記成最近使用並送出（之後照常取 commit）。成功時回傳 1。 */
+int32_t fc_engine_insert_symbol(FcEngine *engine, const uint16_t *text, size_t len);
 
 #ifdef __cplusplus
 }

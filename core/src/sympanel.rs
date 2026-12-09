@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use super::{Action, CandidateItem, CandidateKind, Engine, Key, KeyInput, Panel};
+use super::{Action, CandidateItem, CandidateKind, Engine, Key, KeyInput, Panel, Segment};
 use crate::fcd::Dict;
 use crate::punct;
 use crate::radicals;
@@ -659,6 +659,26 @@ impl Engine {
 
     /// 記住選了的符號（密碼欄位不記）。選了有膚色的變體就記成偏好膚色；
     /// 在變體清單裡選了黃色的基本形則回到預設。
+    /// 方倉助手的符號面板送來的符號：記成最近使用，像在符號表裡選了它一樣送出
+    /// （開著組字區且裡面有字時放進組字區）。符號表開著的話收起來。不合格的字串回傳 false。
+    pub fn insert_symbol(&mut self, s: &str) -> bool {
+        if !crate::learn::symbol_ok(s) {
+            return false;
+        }
+        self.remember_symbol(s);
+        if self.panel == Panel::Symbols {
+            self.close_panel();
+        }
+        self.not_single();
+        if self.opts.preedit && !self.segments.is_empty() {
+            self.insert(Segment::fixed(s.to_string(), true));
+            self.enforce_limit();
+        } else {
+            self.push_commit(s);
+        }
+        true
+    }
+
     fn remember_symbol(&mut self, s: &str) {
         if self.private {
             return;

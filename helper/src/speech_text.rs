@@ -5,7 +5,8 @@
 //! 訊息是一行 UTF-8：`版本<Tab>種類<Tab>文字`，版本目前為 1。
 //! 種類：`commit`（送出）、`select`（組字區中選字）、`browse`（候選游標移動）、
 //! `mode`（中英切換，文字為「中文」或「英文」）、`toggle`（快捷鍵切換發音，文字為「發音開」或「發音關」）、
-//! `open`（工作列輸入指示器的右鍵選單要開視窗，文字為 `settings` 或 `speech`；不唸）。
+//! `open`（工作列輸入指示器的右鍵選單要開視窗，文字為 `settings` 或 `speech`；不唸）、
+//! `panel`、`symstate`（符號面板，見 [`crate::panel_msg`]）。
 
 use fangcang_core::{radicals, Dict, TableId};
 
@@ -24,6 +25,10 @@ pub enum Kind {
     Mode,
     Toggle,
     Open,
+    /// 開符號面板（見 [`crate::panel_msg`]）。
+    Panel,
+    /// 輸入法的符號表狀態（見 [`crate::panel_msg`]）。
+    SymState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +51,8 @@ pub fn parse(line: &str) -> Option<Message> {
         "mode" => Kind::Mode,
         "toggle" => Kind::Toggle,
         "open" => Kind::Open,
+        "panel" => Kind::Panel,
+        "symstate" => Kind::SymState,
         _ => return None,
     };
     Some(Message { kind, text: f.next()?.to_string() })
@@ -107,7 +114,7 @@ pub fn compose(msg: &Message, learn: Learn, dict: Option<&Dict>) -> Option<Strin
         // 固定的幾句，其他內容一律不唸。
         Kind::Mode => matches!(msg.text.as_str(), "中文" | "英文").then(|| msg.text.clone())?,
         Kind::Toggle => matches!(msg.text.as_str(), "發音開" | "發音關").then(|| msg.text.clone())?,
-        Kind::Open => return None,
+        Kind::Open | Kind::Panel | Kind::SymState => return None,
         Kind::Commit => han_only(&msg.text),
         Kind::Select | Kind::Browse => {
             let text = han_only(&msg.text);

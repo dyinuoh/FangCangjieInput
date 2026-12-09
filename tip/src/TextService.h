@@ -13,6 +13,7 @@
 #include "CoreEngine.h"
 #include "LangBarButton.h"
 #include "Speech.h"
+#include "SymbolPanel.h"
 
 namespace fc {
 
@@ -86,6 +87,11 @@ private:
     void ShowModeMenu(POINT pt);
     HWND FocusedContextWindow() const;
     void RunModeMenuCommand(UINT cmd);
+    // 請方倉助手開符號面板（在文字游標附近）；面板送回的符號由 InsertFromPanel 送出。
+    void OpenSymbolPanel();
+    void InsertFromPanel(const std::wstring& text);
+    // 有焦點的文件最上層的 context。
+    Microsoft::WRL::ComPtr<ITfContext> FocusedContext() const;
     // Ctrl+Alt+=：把組字區已選好的字（沒有時用選取的文字）加成使用者詞，並顯示結果。
     void AddWord(ITfContext* ctx);
     // 文字游標附近的螢幕位置（給候選視窗與提示用）。只能在 edit session 中呼叫。
@@ -132,6 +138,12 @@ private:
 
     // 打字時發音。
     Speech speech_;
+    // 方倉助手的符號面板。
+    SymbolPanel panel_;
+    // 上一次候選視窗的位置（應用程式回報的座標）與所在視窗：開符號面板時用。
+    RECT lastCaret_{};
+    HWND lastCaretWnd_ = nullptr;
+    bool haveCaret_ = false;
     // 目前的組字區在密碼欄裡（不學習、不發音）。
     bool privateField_ = false;
     // 上一次的組字區已選字、候選清單（判斷「新選了字」「候選游標移動」用）。

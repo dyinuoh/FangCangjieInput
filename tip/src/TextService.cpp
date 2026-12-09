@@ -136,6 +136,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     if (!ptim) return E_INVALIDARG;
     threadMgr_ = ptim;
     clientId_ = tid;
+    panel_.onInsert = [this](const std::wstring& text) { InsertFromPanel(text); };
 
     ComPtr<ITfSource> source;
     HRESULT hr = threadMgr_.As(&source);
@@ -226,6 +227,8 @@ STDMETHODIMP TextService::Deactivate() {
             threadMgrSinkCookie_ = TF_INVALID_COOKIE;
         }
     }
+    panel_.Close();
+    panel_.onInsert = nullptr;
     if (engine_) engine_->SaveJournal();  // 停用前把還沒寫出的學習記錄寫完
     engine_.reset();
     threadMgr_.Reset();
@@ -272,6 +275,11 @@ bool TextService::KeyboardOpen() const {
 
 namespace {
 // Ctrl+Alt+=（不含 Shift）：手動加詞。
+// Ctrl+`：符號表開著時，請方倉助手開符號面板。
+bool IsSymbolPanelKey(WPARAM vk) {
+    return vk == VK_OEM_3 && (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000);
+}
+
 bool IsAddWordKey(WPARAM vk) {
     return vk == VK_OEM_PLUS && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) &&
            !(GetKeyState(VK_SHIFT) & 0x8000);
@@ -283,6 +291,10 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL
     *pfEaten = FALSE;
     FC_COM_GUARD_BEGIN
     if (engine_ && KeyboardOpen() && IsAddWordKey(wParam)) {
+        *pfEaten = TRUE;
+        return S_OK;
+    }
+    if (engine_ && KeyboardOpen() && IsSymbolPanelKey(wParam) && engine_->InSymbols()) {
         *pfEaten = TRUE;
         return S_OK;
     }
@@ -318,6 +330,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     if (engine_ && pic && KeyboardOpen() && IsAddWordKey(wParam)) {
         *pfEaten = TRUE;
         AddWord(pic);
+        return S_OK;
+    }
+    if (engine_ && KeyboardOpen() && IsSymbolPanelKey(wParam) && engine_->InSymbols()) {
+        *pfEaten = TRUE;
+        OpenSymbolPanel();
         return S_OK;
     }
     if (engine_ && speech_.IsHotkey(wParam)) {
@@ -493,7 +510,7 @@ void TextService::ToggleFullWidth() {
 }
 
 namespace {
-enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings };
+enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings, kMenuSymbolPanel };
 
 const wchar_t* HotkeyLabel(DWORD hotkey) {
     switch (hotkey) {
@@ -515,6 +532,7 @@ std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
                      speech_.options().enabled, false});
     items.push_back({});
+    items.push_back({kMenuSymbolPanel, L"符號面板…", false, !engine_});
     items.push_back({kMenuHelper, L"方倉助手（選項與使用者詞）…", false, false});
     items.push_back({kMenuSpeechSettings, L"發音設定…", false, false});
     return items;
@@ -581,8 +599,51 @@ void TextService::RunModeMenuCommand(UINT cmd) {
     case kMenuSpeech: speech_.Toggle(); break;
     case kMenuHelper: Speech::OpenHelper(false); break;
     case kMenuSpeechSettings: Speech::OpenHelper(true); break;
+    case kMenuSymbolPanel: OpenSymbolPanel(); break;
     default: break;
     }
+}
+
+ComPtr<ITfContext> TextService::FocusedContext() const {
+    ComPtr<ITfDocumentMgr> doc;
+    ComPtr<ITfContext> ctx;
+    if (threadMgr_ && SUCCEEDED(threadMgr_->GetFocus(&doc)) && doc) doc->GetTop(&ctx);
+    return ctx;
+}
+
+void TextService::OpenSymbolPanel() {
+    if (!engine_) return;
+    // 面板放在候選視窗的位置（轉成實體像素）；沒有時用滑鼠游標。
+    RECT rc{};
+    if (haveCaret_) {
+        POINT tl{lastCaret_.left, lastCaret_.top}, br{lastCaret_.right, lastCaret_.bottom};
+        if (lastCaretWnd_) {
+            LogicalToPhysicalPointForPerMonitorDPI(lastCaretWnd_, &tl);
+            LogicalToPhysicalPointForPerMonitorDPI(lastCaretWnd_, &br);
+        }
+        rc = RECT{tl.x, tl.y, br.x, br.y};
+    } else {
+        POINT pt{};
+        GetPhysicalCursorPos(&pt);
+        rc = RECT{pt.x, pt.y, pt.x, pt.y + 16};
+    }
+    if (rc.right < rc.left) rc.right = rc.left;
+    if (rc.bottom < rc.top) rc.bottom = rc.top;
+    if (!panel_.Open(rc)) {
+        if (candidateUi_ && haveCaret_) candidateUi_->window().ShowNotice(L"方倉助手沒在執行，無法開符號面板", lastCaret_, lastCaretWnd_);
+        return;
+    }
+    // 符號表開著的話：保留，在這裡打的搜尋會同步到面板。
+    if (compositionContext_) UpdateDocument(compositionContext_.Get());
+}
+
+void TextService::InsertFromPanel(const std::wstring& text) {
+    if (!engine_ || !KeyboardOpen()) return;
+    ComPtr<ITfContext> ctx = compositionContext_ ? compositionContext_ : FocusedContext();
+    if (!ctx) return;
+    if (!engine_->InsertSymbol(text)) return;
+    HRESULT hr = UpdateDocument(ctx.Get());
+    if (FAILED(hr)) LogF(L"送出符號面板的符號失敗 0x%08lX", static_cast<unsigned long>(hr));
 }
 
 void TextService::SyncModeToSystem() {
@@ -662,6 +723,16 @@ HRESULT TextService::UpdateDocument(ITfContext* ctx, bool allowAsync) {
     const PreeditState preedit = engine_->PreeditDetail();
     const CandidateSnapshot snap = engine_->Candidates();
     const SpeechKind commitKind = TrackSpeech(commit, snap);
+    // 符號面板：在這裡打的搜尋同步過去。
+    if (panel_.IsOpen()) {
+        const bool searching = snap.isSymbols() && snap.symbolTabs.size() == 1 &&
+                               (snap.symbolTabs[0] == L"搜尋" || snap.symbolTabs[0] == L"碼位");
+        if (searching) {
+            panel_.SyncState(snap.symbolTabs[0], snap.items);
+        } else {
+            panel_.SyncState(L"", {});
+        }
+    }
     ComPtr<ITfContext> context(ctx);
     return EditSession::Run(
         ctx, clientId_, Self(),
@@ -789,6 +860,11 @@ void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const Cand
     RECT rc{};
     HWND wnd = nullptr;
     bool haveRect = CaretRect(ec, ctx, range.Get(), &rc, &wnd);
+    if (haveRect) {
+        lastCaret_ = rc;
+        lastCaretWnd_ = wnd;
+        haveCaret_ = true;
+    }
     if (!haveRect && !candidateUi_->IsShownByUs()) {
         POINT pt{};
         GetCursorPos(&pt);

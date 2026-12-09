@@ -15,6 +15,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod panel;
+#[cfg(windows)]
+mod panel_ui;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod setup;

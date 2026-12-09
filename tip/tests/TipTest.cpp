@@ -96,6 +96,7 @@ DWORD GetTestOption(const wchar_t* name, DWORD fallback) {
 }
 
 // 假的方倉助手發音管道：收下文字服務送來的每一則訊息（FANGCANG_SPEECH_PIPE 指到這裡）。
+// 符號面板的連線（panel 訊息）留著，SendInsert 從那裡把符號送回文字服務。
 class SpeechSink {
 public:
     SpeechSink() {
@@ -110,7 +111,25 @@ public:
         HANDLE h = CreateFileW(name_.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
         if (thread_.joinable()) thread_.join();
+        if (panel_ != INVALID_HANDLE_VALUE) CloseHandle(panel_);
         SetEnvironmentVariableW(L"FANGCANG_SPEECH_PIPE", nullptr);
+    }
+    // 像方倉助手的符號面板一樣，把符號送回開面板的文字服務。
+    bool SendInsert(const std::string& utf8) {
+        std::lock_guard<std::mutex> lock(m_);
+        if (panel_ == INVALID_HANDLE_VALUE) return false;
+        const std::string line = "1\tinsert\t" + utf8 + "\n";
+        DWORD n = 0;
+        return WriteFile(panel_, line.data(), static_cast<DWORD>(line.size()), &n, nullptr) && n == line.size();
+    }
+    // 關掉符號面板的連線（像方倉助手換給別的程式時）。
+    void DropPanel() {
+        std::lock_guard<std::mutex> lock(m_);
+        if (panel_ != INVALID_HANDLE_VALUE) {
+            DisconnectNamedPipe(panel_);
+            CloseHandle(panel_);
+            panel_ = INVALID_HANDLE_VALUE;
+        }
     }
     // 等到至少收到 atLeast 則（最多 1 秒），再多等一下確定沒有更多，取出全部。
     std::vector<std::string> Take(size_t atLeast) {
@@ -124,8 +143,8 @@ public:
 
 private:
     HANDLE Create() {
-        return CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                                PIPE_UNLIMITED_INSTANCES, 0, 4096, 0, nullptr);
+        return CreateNamedPipeW(name_.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                PIPE_UNLIMITED_INSTANCES, 4096, 16384, 0, nullptr);
     }
     size_t Count() {
         std::lock_guard<std::mutex> lock(m_);
@@ -136,14 +155,22 @@ private:
             HANDLE cur = next_;
             ConnectNamedPipe(cur, nullptr);
             next_ = stop_ ? INVALID_HANDLE_VALUE : Create();
-            char buf[4096];
+            static char buf[16384];
             DWORD n = 0;
+            bool keep = false;
             if (!stop_ && ReadFile(cur, buf, sizeof(buf), &n, nullptr) && n > 0) {
                 std::lock_guard<std::mutex> lock(m_);
                 msgs_.emplace_back(buf, n);
+                if (msgs_.back().rfind("1\tpanel\t", 0) == 0) {
+                    if (panel_ != INVALID_HANDLE_VALUE) CloseHandle(panel_);
+                    panel_ = cur;
+                    keep = true;
+                }
             }
-            DisconnectNamedPipe(cur);
-            CloseHandle(cur);
+            if (!keep) {
+                DisconnectNamedPipe(cur);
+                CloseHandle(cur);
+            }
         }
     }
 
@@ -153,6 +180,7 @@ private:
     std::thread thread_;
     std::mutex m_;
     std::vector<std::string> msgs_;
+    HANDLE panel_ = INVALID_HANDLE_VALUE;
 };
 
 // 假的 ITfMenu：記下輸入指示器的右鍵選單（InitMenu）加了哪些項目。
@@ -540,6 +568,14 @@ void SetShift(bool down) {
     ks[VK_CAPITAL] = 0;
     ks[VK_CONTROL] = ks[VK_LCONTROL] = ks[VK_RCONTROL] = 0;
     ks[VK_MENU] = ks[VK_LMENU] = ks[VK_RMENU] = 0;
+    SetKeyboardState(ks);
+}
+
+void SetCtrl(bool down) {
+    BYTE ks[256];
+    GetKeyboardState(ks);
+    ks[VK_CONTROL] = ks[VK_LCONTROL] = down ? 0x80 : 0;
+    ks[VK_RCONTROL] = 0;
     SetKeyboardState(ks);
 }
 
@@ -1264,14 +1300,68 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
                       (info.dwStyle & TF_LBI_STYLE_BTN_BUTTON),
                   "中英按鈕同時是按鈕與選單（輸入指示器才會處理右鍵）");
             FakeMenu fm;
-            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 6 && fm.items[0].text == L"中文" &&
+            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 7 && fm.items[0].text == L"中文" &&
                       (fm.items[0].flags & TF_LBMENUF_CHECKED) && fm.items[2].text == L"打字發音" &&
                       (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[3].flags & TF_LBMENUF_SEPARATOR) &&
-                      fm.items[5].text == L"發音設定…",
-                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、分隔線、方倉助手、發音設定");
-            Check(found && SUCCEEDED(button->OnMenuSelect(fm.items[4].id)), "OnMenuSelect：方倉助手");
+                      fm.items[4].text == L"符號面板…" && fm.items[6].text == L"發音設定…",
+                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、分隔線、符號面板、方倉助手、發音設定");
+            Check(found && SUCCEEDED(button->OnMenuSelect(fm.items[5].id)), "OnMenuSelect：方倉助手");
             m = sink.Take(1);
             Check(m.size() == 1 && m[0] == "1\topen\tsettings", "從系統選單選方倉助手也會請它開主視窗");
+        }
+        // ---- 符號面板：Ctrl+` 連上方倉助手，助手送回的符號由文字服務送出 ----
+        {
+            auto ctrlKey = [&](WPARAM vk) {
+                SetCtrl(true);
+                int r = press(vk);
+                SetCtrl(false);
+                return r;
+            };
+            // 等方倉助手送回的符號經訊息視窗、edit session 進到文件。
+            auto pumpUntil = [&](const std::wstring& want) {
+                for (int i = 0; i < 100 && store->text != want; ++i) {
+                    MSG msg;
+                    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                return store->text == want;
+            };
+            Check(ctrlKey(VK_OEM_3) == FALSE, "沒開符號表時放行 Ctrl+`");
+            Check(!sink.SendInsert("x"), "還沒開符號面板");
+            press(VK_OEM_3);
+            Check(ctrlKey(VK_OEM_3) == TRUE, "符號表裡 Ctrl+` 開符號面板");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0].rfind("1\tpanel\t", 0) == 0, "請方倉助手開符號面板（帶游標位置）");
+            press(VK_OEM_7);
+            for (WPARAM vk : {'H', 'E', 'A', 'R', 'T'}) press(vk);
+            m = sink.Take(1);
+            const std::string searchHead = "1\tsymstate\t" + Utf8(L"搜尋") + "\x1f";
+            Check(!m.empty() && m.back().rfind(searchHead, 0) == 0 && m.back().find(Utf8(L"\u2665")) != std::string::npos,
+                  "在原程式打的搜尋同步到面板");
+            press(VK_ESCAPE);
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == "1\tsymstate\t", "清掉搜尋時面板的搜尋也清掉");
+            press(VK_ESCAPE);
+            Check(store->text == expect && !composing(), "Esc 關閉符號表（面板留著）");
+            Check(sink.SendInsert(Utf8(L"\u2603")), "方倉助手送回 ☃");
+            expect += L"\u2603";
+            Check(pumpUntil(expect), "面板送回的符號送進文件");
+            Check(sink.SendInsert(Utf8(L"\U0001F44D\U0001F3FC")), "方倉助手送回 👍🏼");
+            expect += L"\U0001F44D\U0001F3FC";
+            Check(pumpUntil(expect), "emoji 序列整段送出");
+            Check(sink.SendInsert("bad\x07"), "方倉助手送回不合格的字串");
+            Check(!pumpUntil(expect + L"bad"), "不合格的字串不送出");
+            sink.DropPanel();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            Check(!sink.SendInsert("x"), "方倉助手關掉連線");
+            press(VK_OEM_3);
+            Check(ctrlKey(VK_OEM_3) == TRUE, "再開一次符號面板");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0].rfind("1\tpanel\t", 0) == 0, "重新連上方倉助手");
+            press(VK_ESCAPE);
         }
         SetTestOption(L"Speech", 0);
         Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "發音測試結束");

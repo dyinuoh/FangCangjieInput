@@ -346,6 +346,12 @@ CandidateSnapshot CoreEngine::Candidates() const {
     return snap;
 }
 
+bool CoreEngine::InSymbols() const noexcept { return fc_engine_symbol_tab(engine_) >= 0; }
+
+bool CoreEngine::InsertSymbol(const std::wstring& text) noexcept {
+    return fc_engine_insert_symbol(engine_, reinterpret_cast<const uint16_t*>(text.data()), text.size()) != 0;
+}
+
 bool CoreEngine::SelectCandidate(size_t index) noexcept {
     return fc_engine_select_candidate(engine_, index) != 0;
 }

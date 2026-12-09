@@ -39,7 +39,7 @@ bool ScreenReaderRunning() {
     return SystemParametersInfoW(SPI_GETSCREENREADER, 0, &on, 0) && on;
 }
 
-std::string ToUtf8(const std::wstring& s) {
+std::string Utf8(const std::wstring& s) {
     if (s.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
     std::string out(n > 0 ? n : 0, '\0');
@@ -253,10 +253,29 @@ void Speech::Say(SpeechKind kind, const std::wstring& text, bool privateField) n
         std::string line = "1\t";
         line += KindName(kind);
         line += '\t';
-        line += ToUtf8(body);
+        line += Utf8(body);
         SendLine(line);
     } catch (...) {
     }
+}
+
+void HelperPipeName(wchar_t* name, size_t cap) { PipeName(name, cap); }
+
+bool HelperServerLooksRight(HANDLE pipe) { return ServerLooksRight(pipe); }
+
+bool SendHelperLine(const std::string& line, bool allowForeground) noexcept {
+    return SendLine(line, allowForeground);
+}
+
+std::string ToUtf8(const std::wstring& s) { return Utf8(s); }
+
+std::wstring FromUtf8(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
 }
 
 }  // namespace fc
