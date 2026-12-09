@@ -32,7 +32,7 @@
   <ItemDefinitionGroup>
     <Link>
       <ModuleDefinitionFile>src\FangCang.def</ModuleDefinitionFile>
-      <AdditionalDependencies>$(CoreLibDir)fangcang_core.lib;ntdll.lib;userenv.lib;ws2_32.lib;dbghelp.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;shell32.lib;user32.lib;d2d1.lib;dwrite.lib;dwmapi.lib;shcore.lib;uiautomationcore.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(CoreLibDir)fangcang_core.lib;ntdll.lib;synchronization.lib;userenv.lib;ws2_32.lib;dbghelp.lib;ole32.lib;oleaut32.lib;uuid.lib;advapi32.lib;shell32.lib;user32.lib;d2d1.lib;dwrite.lib;dwmapi.lib;shcore.lib;uiautomationcore.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
