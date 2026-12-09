@@ -39,7 +39,7 @@ cargo run --release -p dictc -- import-words --freq phrase.occ -o data/words.tsv
 | [SQLite](https://sqlite.org/)（經 libsqlite3-sys 的 `bundled` 編入） | libsqlite3-sys 0.35 | 公有領域 | 使用者資料庫 `user.db` |
 | [rusqlite](https://github.com/rusqlite/rusqlite) | 0.37 | MIT | SQLite 的 Rust 介面 |
 | [windows-sys](https://github.com/microsoft/windows-rs) | 0.61 | MIT 或 Apache-2.0 | Win32 API 宣告 |
-| [windows](https://github.com/microsoft/windows-rs) | 0.62 | MIT 或 Apache-2.0 | WinRT 語音合成（打字發音） |
+| [windows](https://github.com/microsoft/windows-rs)、windows-core | 0.62 | MIT 或 Apache-2.0 | WinRT 語音合成（打字發音）；Direct2D／DirectWrite（符號面板） |
 
 以上授權皆與 GPL-3.0 相容；發佈安裝程式時一併附上各自的授權文字（M4 安裝程式處理）。
 
