@@ -92,6 +92,13 @@ private:
     void InsertFromPanel(const std::wstring& text);
     // 有焦點的文件最上層的 context。
     Microsoft::WRL::ComPtr<ITfContext> FocusedContext() const;
+    // 連按兩下逗號切換了成語快打：存設定、顯示提示、發音。
+    void HandleIdiomToggle();
+    // 等第二下逗號的計時器：時間到了送出「，」。
+    void StartCommaTimer();
+    void StopCommaTimer();
+    void OnCommaTimer();
+    static void CALLBACK CommaTimerProc(HWND, UINT, UINT_PTR id, DWORD);
     // Ctrl+Alt+=：把組字區已選好的字（沒有時用選取的文字）加成使用者詞，並顯示結果。
     void AddWord(ITfContext* ctx);
     // 文字游標附近的螢幕位置（給候選視窗與提示用）。只能在 edit session 中呼叫。
@@ -152,6 +159,8 @@ private:
     std::wstring lastFirstCand_;
     UINT lastHighlight_ = 0;
 
+    // 等第二下逗號的執行緒計時器。
+    UINT_PTR commaTimer_ = 0;
     // 單按 Shift（按下到放開之間沒有別的鍵）切換中英。
     bool shiftAlone_ = false;
     // 正在把模式寫進 compartment，忽略自己引起的變更通知。

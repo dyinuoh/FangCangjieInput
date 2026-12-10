@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 7u
+#define FC_ABI_VERSION 8u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -50,6 +50,8 @@ extern "C" {
 #define FC_OPT_LEARNING    5u  /* 從使用者的選擇學習：1 = 開（預設） */
 #define FC_OPT_TABLES      6u  /* 碼表：1 = 三代（預設）、2 = 五代、3 = 三代主五代輔、4 = 五代主三代輔 */
 #define FC_OPT_QUICK       7u  /* 簡易（速成）：1 = 開 */
+#define FC_OPT_IDIOM       8u  /* 成語快打：1 = 開（預設關） */
+#define FC_OPT_IDIOM_PREFIX_ONLY 9u  /* 成語快打只用一個字比對時只找開頭：1 = 開（預設關，比對任何位置） */
 
 /* fc_engine_add_word 的結果 */
 #define FC_ADD_WORD_INVALID 0  /* 不是 2～8 個漢字 */
@@ -144,8 +146,18 @@ void fc_engine_clear_commit(FcEngine *engine);
 /* 候選清單。index 為絕對位置。 */
 void fc_engine_page_info(const FcEngine *engine, FcPageInfo *out);
 size_t fc_engine_candidate(const FcEngine *engine, size_t index, uint16_t *buf, size_t cap);
-/* 目前的候選是聯想詞（以 Shift+數字選取）時回傳 1。 */
+/* 目前的候選是聯想詞（以 Shift+數字選取）時回傳 1。成語快打的成語也在聯想詞清單裡。 */
 int32_t fc_engine_is_association(const FcEngine *engine);
+
+/* 讀選項（FC_OPT_*）目前的值；未知的選項回傳 0。 */
+uint32_t fc_engine_get_option(const FcEngine *engine, uint32_t option);
+/* 有「，」在等第二下逗號（連按兩下切換成語快打）時回傳 1：約 0.5 秒後呼叫 fc_engine_tick。
+   等待期間 fc_engine_test_key 對任何鍵都回傳 1；fc_engine_process_key 回傳 0（放行）時仍要送出 commit。 */
+int32_t fc_engine_comma_pending(const FcEngine *engine);
+/* 時間到了：送出還在等第二下逗號的「，」。組字區或送出文字有變時回傳 1。 */
+int32_t fc_engine_tick(FcEngine *engine);
+/* 連按兩下逗號切換了成語快打時取走新狀態：1 = 開、0 = 關；沒有切換時回傳 -1。 */
+int32_t fc_engine_take_idiom_toggle(FcEngine *engine);
 /* 候選的提示：倉頡字根；聯想詞為選取方式；符號沒有提示。 */
 size_t fc_engine_candidate_comment(const FcEngine *engine, size_t index, uint16_t *buf, size_t cap);
 /* 選第 index 個候選（放入組字區或送出）；成功回傳 1。 */

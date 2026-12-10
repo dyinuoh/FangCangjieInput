@@ -25,6 +25,10 @@ pub const WORD_RULE: (&str, u32) = ("WordRule", 1);
 pub const TABLES: (&str, u32) = ("Tables", 1);
 /// 1 = 簡易（速成）。
 pub const QUICK: (&str, u32) = ("Quick", 0);
+/// 成語快打（輸入法裡連按兩下逗號鍵也會切換這個值）。
+pub const IDIOM: (&str, u32) = ("Idiom", 0);
+/// 成語快打只用一個字比對時只找成語開頭（預設比對任何位置）。
+pub const IDIOM_PREFIX_ONLY: (&str, u32) = ("IdiomPrefixOnly", 0);
 
 // ---- 發音（文字服務讀前幾個決定何時送出；方倉助手讀其餘的決定怎麼唸）----
 /// 發音總開關（快捷鍵也會切換這個值）。

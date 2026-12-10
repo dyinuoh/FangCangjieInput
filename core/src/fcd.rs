@@ -54,6 +54,10 @@ pub const RUNS_ID: u32 = 35;
 pub const FOLLOW_SEP: char = '\u{1f}';
 /// 系統詞庫：單字的注音讀音（「字\t注音」→ 讀音的常用程度，越大越常用）。發音的學習功能用。
 pub const ZHUYIN_ID: u32 = 36;
+/// 系統詞庫：成語（成語 → 排序值，見 [`crate::idiom::pack`]）。成語快打用。
+pub const IDIOM_ID: u32 = 37;
+/// 系統詞庫：字到成語的索引（「字\u{1f}成語」→ 排序值）。成語快打比對任意位置用。
+pub const IDIOM_CHAR_ID: u32 = 38;
 /// 使用者快照：最近使用的符號（符號 → 最後使用的 Unix 秒）。
 pub const RECENT_SYMBOLS_ID: u32 = 46;
 /// 使用者快照：符號表的偏好（例如 "tone" → 偏好膚色 0–5）。

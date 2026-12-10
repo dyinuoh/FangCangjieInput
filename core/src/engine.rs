@@ -37,6 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::fcd::{Dict, TableId, MAX_CODE_LEN};
+use crate::idiom::{self, Place};
 use crate::learn::{self, AddWord, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
 use crate::punct;
 use crate::radicals;
@@ -67,6 +68,12 @@ const ADJUST_WINDOW: usize = 4;
 const MAX_GROUP: usize = 4;
 /// 聯想詞最多幾個。
 const MAX_ASSOC: usize = 9;
+/// 成語快打最多列幾句。
+const MAX_IDIOMS: usize = 45;
+/// 聯想詞清單第一頁最多放幾句成語（其餘位置給一般聯想詞）。
+const IDIOM_FIRST_PAGE: usize = 5;
+/// 連按兩下逗號鍵切換成語快打：兩下的間隔上限（毫秒）。
+pub const COMMA_TOGGLE_MS: u64 = 500;
 /// 自動挑字時，單獨成段的候選每往後一名扣的分數（讓首選在沒有詞可組時維持首選）。
 const RANK_PENALTY: f64 = 1.0;
 
@@ -160,6 +167,10 @@ pub struct Options {
     pub tables: Tables,
     /// 簡易（速成）：單字碼為主碼表的首碼加尾碼。
     pub quick: bool,
+    /// 成語快打：選字後依游標前一兩個字列出成語。
+    pub idiom: bool,
+    /// 成語快打只用一個字比對時，只找以它開頭的成語（預設比對任何位置）。
+    pub idiom_prefix_only: bool,
 }
 
 impl Default for Options {
@@ -172,6 +183,8 @@ impl Default for Options {
             learning: true,
             tables: Tables::Cangjie3,
             quick: false,
+            idiom: false,
+            idiom_prefix_only: false,
         }
     }
 }
@@ -190,6 +203,8 @@ pub enum CandidateKind {
     Association,
     /// 符號表的分類清單或區塊清單中的一項（選了就切過去）。
     Category,
+    /// 成語快打的成語（和聯想詞一樣以 Shift+數字選取）。
+    Idiom,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +332,32 @@ pub struct Engine {
     run: String,
     /// 符號表。
     sym: SymbolState,
+    /// 聯想詞清單中成語的選法，與 candidates 同序；一般聯想詞為 None。
+    idiom_picks: Vec<Option<IdiomPick>>,
+    /// 剛打的「，」：0.5 秒內再按一次逗號就拿掉它並切換成語快打。
+    comma_hold: Option<CommaHold>,
+    /// 連按兩下逗號切換了成語快打（新的開關狀態），等文字服務取走。
+    idiom_toggled: Option<bool>,
+    /// 正在處理的鍵是逗號（可能是連按兩下的第一下）。
+    comma_gesture: bool,
+}
+
+/// 選了成語之後怎麼放入。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IdiomPick {
+    /// 取代游標前幾個漢字（0 表示接在後面）。
+    replace: usize,
+    /// 放入的文字。
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommaHold {
+    /// 「，」在組字區的第幾段。
+    idx: usize,
+    ms: u64,
+    /// 「，」本來會直接送出，先留在組字區等第二下；沒等到就送出。
+    deferred: bool,
 }
 
 fn is_wildcard(c: char) -> bool {
@@ -374,6 +415,10 @@ impl Engine {
             chain_broken: false,
             run: String::new(),
             sym: SymbolState::default(),
+            idiom_picks: Vec::new(),
+            comma_hold: None,
+            idiom_toggled: None,
+            comma_gesture: false,
         }
     }
 
@@ -571,6 +616,7 @@ impl Engine {
 
     /// 改選項。關掉組字區時，組字區裡的字立即送出。
     pub fn set_options(&mut self, opts: Options) {
+        self.comma_hold = None;
         let tables_changed = opts.tables != self.opts.tables || opts.quick != self.opts.quick;
         self.opts = opts;
         if tables_changed {
@@ -581,7 +627,7 @@ impl Engine {
                 self.close_panel();
             }
         }
-        if !opts.association && self.panel == Panel::Assoc {
+        if !opts.association && !opts.idiom && self.panel == Panel::Assoc {
             self.close_panel();
         }
         if self.panel == Panel::Code {
@@ -606,6 +652,7 @@ impl Engine {
                 let raw = std::mem::take(&mut self.code);
                 self.insert(Segment::fixed(raw, true));
             }
+            self.comma_hold = None;
             self.commit_segments();
             self.finish_run();
             self.close_panel();
@@ -709,6 +756,7 @@ impl Engine {
     pub fn candidate_comment(&self, index: usize) -> String {
         match self.candidates().get(index) {
             Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
+            Some(c) if c.kind == CandidateKind::Idiom => "成語：Shift＋數字".to_string(),
             Some(c) if self.panel == Panel::Symbols => self.symbol_comment(c),
             // 簡易模式：單字顯示完整倉頡碼的字根，方便學全碼。
             Some(c) if self.quick_active() && c.kind == CandidateKind::Char => {
@@ -729,12 +777,14 @@ impl Engine {
         self.last_commit.clear();
         self.run.clear();
         self.last_single = false;
+        self.comma_hold = None;
         self.close_panel();
     }
 
     /// 送出組字區已選好的字（不含打到一半的碼），清掉其餘狀態。
     /// 焦點切換、應用程式結束組字時用，避免使用者選好的字消失。
     pub fn flush(&mut self) {
+        self.comma_hold = None;
         self.code.clear();
         self.close_panel();
         self.commit_segments();
@@ -771,6 +821,7 @@ impl Engine {
         }
         self.panel = Panel::Closed;
         self.candidates.clear();
+        self.idiom_picks.clear();
         self.highlight = 0;
     }
 
@@ -906,30 +957,61 @@ impl Engine {
         self.panel = if self.candidates.is_empty() { Panel::Closed } else { Panel::Code };
     }
 
-    /// 聯想詞：游標前（或最後送出）的一兩個漢字開頭的詞，取剩下的部分。
+    /// 聯想詞清單：游標前（或最後送出）的一兩個漢字開頭的詞，取剩下的部分；
+    /// 開了成語快打時再加上含有這些字的成語。
     fn open_association(&mut self) {
         self.close_panel();
-        if !self.opts.association || !self.code.is_empty() {
+        if !self.code.is_empty() || !(self.opts.association || self.idiom_active()) {
             return;
         }
-        let source = if self.segments.is_empty() {
-            self.last_commit.clone()
-        } else {
+        let in_preedit = !self.segments.is_empty();
+        let source = if in_preedit {
             self.segments[..self.cursor].iter().map(|s| s.text.as_str()).collect::<String>()
+        } else {
+            self.last_commit.clone()
         };
         let tail = han_tail(&source, 2);
         if tail.is_empty() {
             return;
         }
+        let words = if self.opts.association { self.word_associations(&tail) } else { Vec::new() };
+        let idioms = if self.idiom_active() { self.idiom_candidates(&tail, in_preedit) } else { Vec::new() };
+        // 第一頁：最多 IDIOM_FIRST_PAGE 句成語，其餘給一般聯想詞；之後的頁全是成語。
+        let n_words = words.len().min(PAGE_SIZE - idioms.len().min(IDIOM_FIRST_PAGE));
+        let n_first = idioms.len().min(PAGE_SIZE - n_words);
+        let mut items = Vec::new();
+        let mut picks = Vec::new();
+        let mut idioms = idioms.into_iter();
+        for (c, p) in idioms.by_ref().take(n_first) {
+            items.push(c);
+            picks.push(Some(p));
+        }
+        for c in words.into_iter().take(n_words) {
+            items.push(c);
+            picks.push(None);
+        }
+        for (c, p) in idioms {
+            items.push(c);
+            picks.push(Some(p));
+        }
+        if !items.is_empty() {
+            self.candidates = items;
+            self.idiom_picks = picks;
+            self.panel = Panel::Assoc;
+        }
+    }
+
+    /// 一般聯想詞：使用者的接續紀錄與詞庫裡以 tail（或它的最後一字）開頭的詞。
+    fn word_associations(&self, tail: &str) -> Vec<CandidateItem> {
         let mut items: Vec<CandidateItem> = Vec::new();
-        let mut prefixes = vec![tail.clone()];
+        let mut prefixes = vec![tail.to_string()];
         if tail.chars().count() == 2 {
             prefixes.push(tail.chars().skip(1).collect());
         }
         // 使用者的接續紀錄與使用者詞先列。
         let now = self.now();
         let mut user_items: Vec<String> =
-            self.user.follows(&han_tail(&tail, 1), now).into_iter().map(|(t, _)| t).collect();
+            self.user.follows(&han_tail(tail, 1), now).into_iter().map(|(t, _)| t).collect();
         for p in &prefixes {
             user_items.extend(self.user.continuations(p));
         }
@@ -950,10 +1032,71 @@ impl Engine {
                 }
             }
         }
-        if !items.is_empty() {
-            self.candidates = items;
-            self.panel = Panel::Assoc;
+        items
+    }
+
+    /// 成語快打開著（密碼欄位不用）。
+    fn idiom_active(&self) -> bool {
+        self.opts.idiom && !self.private
+    }
+
+    /// 含有 tail（一兩個漢字）的成語，排好序。
+    ///
+    /// 在組字區裡（replace）：兩個字依序出現在成語任何位置的先列，再列含有最後一個字的
+    /// （預設任何位置，選項可改成只比對開頭）；選了就取代這些字。
+    /// 字已經送出時：只能接在後面，所以只列以這些字開頭的成語，選了放入剩下的部分。
+    #[allow(clippy::type_complexity)]
+    fn idiom_candidates(&self, tail: &str, replace: bool) -> Vec<(CandidateItem, IdiomPick)> {
+        let chars: Vec<char> = tail.chars().collect();
+        let mut keys: Vec<String> = Vec::new();
+        if chars.len() == 2 {
+            keys.push(tail.to_string());
         }
+        keys.push(chars[chars.len() - 1].to_string());
+        let now = self.now();
+        let mut found: Vec<(f64, u8, u32, bool, bool, u32, CandidateItem, IdiomPick)> = Vec::new();
+        for key in keys {
+            let n = key.chars().count();
+            let anywhere = replace && (n == 2 || !self.opts.idiom_prefix_only);
+            for f in idiom::find(&self.dict, &key, anywhere) {
+                if found.iter().any(|x| x.6.text == f.text) {
+                    continue;
+                }
+                let pick = if replace {
+                    IdiomPick { replace: n, text: f.text.clone() }
+                } else {
+                    match f.text.strip_prefix(key.as_str()) {
+                        Some(rest) if !rest.is_empty() => IdiomPick { replace: 0, text: rest.to_string() },
+                        _ => continue,
+                    }
+                };
+                let (freq, main, num) = idiom::unpack(f.value);
+                let u = self.user.usage(&f.text, now);
+                let learned = if u >= 0.05 { u } else { 0.0 };
+                // 比對等級：兩個字都符合的排在只符合一個字的前面；同樣字數時開頭、相鄰、其他。
+                let rank: u8 = match (n, f.place) {
+                    (2, Place::Start) => 0,
+                    (2, Place::Adjacent) => 1,
+                    (2, _) => 2,
+                    (_, Place::Start) => 3,
+                    _ => 4,
+                };
+                let four = idiom::han_chars(&f.text).len() == 4;
+                let item = CandidateItem { text: f.text.clone(), code: String::new(), kind: CandidateKind::Idiom, freq };
+                found.push((learned, rank, freq, four, main, num, item, pick));
+            }
+        }
+        // 排序：學過的（分數高的先）＞比對等級＞詞頻＞四字＞主條＞編號。
+        found.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then(a.1.cmp(&b.1))
+                .then(b.2.cmp(&a.2))
+                .then(b.3.cmp(&a.3))
+                .then(b.4.cmp(&a.4))
+                .then(a.5.cmp(&b.5))
+        });
+        found.truncate(MAX_IDIOMS);
+        found.into_iter().map(|x| (x.6, x.7)).collect()
     }
 
     // ---- 組字區 ----
@@ -1020,8 +1163,100 @@ impl Engine {
     /// 組字區關閉時：放入的字立即送出。
     fn finish(&mut self) {
         if !self.opts.preedit && self.code.is_empty() && !matches!(self.panel, Panel::Segment(_)) {
+            match self.comma_hold {
+                // 等第二下逗號的「，」先留著，其餘送出。
+                Some(h) if h.deferred && h.idx < self.segments.len() => {
+                    let seg = self.segments.remove(h.idx);
+                    self.commit_segments();
+                    self.segments.push(seg);
+                    self.cursor = 1;
+                    self.comma_hold = Some(CommaHold { idx: 0, ..h });
+                }
+                _ => self.commit_segments(),
+            }
+        }
+    }
+
+    // ---- 成語快打 ----
+
+    /// 放入選中的成語：在組字區裡取代游標前的字，或接在已送出的字後面。
+    fn pick_idiom(&mut self, idiom: &str, pick: IdiomPick) {
+        // 記住選過的成語（用它的詞碼記，下次排前面；打詞碼時也排前面）。
+        if let Some(code) = self.dict.codes_of(self.words_table(), idiom).into_iter().next() {
+            self.learn_pick(&code, idiom);
+        }
+        self.not_single();
+        self.break_chain();
+        if pick.replace > 0 && !self.segments.is_empty() {
+            self.remove_chars_before_cursor(pick.replace);
+            self.insert(Segment::fixed(pick.text, false));
+            self.enforce_limit();
+        } else if self.opts.preedit && !self.segments.is_empty() {
+            self.insert(Segment::fixed(pick.text, false));
+            self.enforce_limit();
+        } else {
+            self.push_commit(&pick.text);
+        }
+    }
+
+    /// 刪掉組字區游標前的 n 個字（可能只刪一段的後半）。
+    fn remove_chars_before_cursor(&mut self, n: usize) {
+        let mut left = n;
+        while left > 0 && self.cursor > 0 {
+            let i = self.cursor - 1;
+            let count = self.segments[i].text.chars().count();
+            if count <= left {
+                self.segments.remove(i);
+                self.cursor -= 1;
+                left -= count;
+            } else {
+                let keep: String = self.segments[i].text.chars().take(count - left).collect();
+                self.segments[i] = Segment::fixed(keep, false);
+                left = 0;
+            }
+        }
+    }
+
+    /// 連按兩下逗號切換了成語快打時，取走新的開關狀態（文字服務據此存設定、顯示提示）。
+    pub fn take_idiom_toggle(&mut self) -> Option<bool> {
+        self.idiom_toggled.take()
+    }
+
+    /// 有剛打的「，」在等第二下逗號。
+    pub fn comma_pending(&self) -> bool {
+        self.comma_hold.is_some()
+    }
+
+    /// 時間到了：等第二下逗號的「，」不再等。本來要直接送出的就送出。
+    /// 狀態有變（組字區或送出文字要更新）時回傳 true。
+    pub fn tick(&mut self) -> bool {
+        match self.comma_hold {
+            Some(h) if self.now().saturating_sub(h.ms) > COMMA_TOGGLE_MS => {
+                self.comma_hold = None;
+                self.settle_comma(h);
+                h.deferred
+            }
+            _ => false,
+        }
+    }
+
+    fn settle_comma(&mut self, h: CommaHold) {
+        if h.deferred && self.code.is_empty() {
             self.commit_segments();
         }
+    }
+
+    /// 第二下逗號：拿掉第一下放的「，」，切換成語快打。
+    fn toggle_by_comma(&mut self, h: CommaHold) {
+        self.close_panel();
+        if h.idx < self.segments.len() {
+            self.segments.remove(h.idx);
+            if self.cursor > h.idx {
+                self.cursor -= 1;
+            }
+        }
+        self.opts.idiom = !self.opts.idiom;
+        self.idiom_toggled = Some(self.opts.idiom);
     }
 
     /// 重新挑選第 `at` 段附近（往前 ADJUST_WINDOW 段內）沒有鎖定的重碼字。
@@ -1339,6 +1574,14 @@ impl Engine {
                 self.open_association();
             }
             Action::Choose(i, manual, then) => self.choose(i, manual, then),
+            Action::Output(s) if self.comma_gesture => {
+                // 逗號：「，」先放進組字區，等看看有沒有第二下。
+                self.not_single();
+                let deferred = !self.opts.preedit || self.segments.is_empty();
+                self.insert(Segment::fixed(s, true));
+                self.enforce_limit();
+                self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: self.now(), deferred });
+            }
             Action::Output(s) => {
                 self.not_single();
                 if self.opts.preedit && !self.segments.is_empty() {
@@ -1416,6 +1659,13 @@ impl Engine {
             }
             Action::PickAssoc(i) => {
                 let Some(text) = self.candidates.get(i).map(|c| c.text.clone()) else { return };
+                if let Some(Some(pick)) = self.idiom_picks.get(i).cloned() {
+                    self.close_panel();
+                    self.pick_idiom(&text, pick);
+                    self.open_association();
+                    self.finish();
+                    return;
+                }
                 self.close_panel();
                 let prev = self.prev_han();
                 self.learn_follow(&prev, &text);
@@ -1498,6 +1748,10 @@ impl Engine {
                     self.insert(Segment::fixed(p.clone(), true));
                 }
                 self.enforce_limit();
+                if then.is_some() && self.comma_gesture {
+                    let deferred = !self.opts.preedit;
+                    self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: now, deferred });
+                }
                 self.finish();
                 if then.is_none() {
                     self.open_association();
@@ -1507,14 +1761,36 @@ impl Engine {
     }
 
     /// 這個鍵是否要由輸入法處理（不改變狀態，對應 TSF 的 OnTestKeyDown）。
+    ///
+    /// 有「，」在等第二下逗號、而且它本來要直接送出時，任何鍵都要交給 [`Engine::process_key`]：
+    /// 先送出「，」，再處理這個鍵（這個鍵若要放行，process_key 回傳 false，呼叫端仍要送出文字）。
     pub fn test_key(&self, k: &KeyInput) -> bool {
+        if self.comma_hold.is_some_and(|h| h.deferred) {
+            return true;
+        }
         self.decide(k) != Action::PassThrough
     }
 
     /// 處理按鍵；回傳是否吃掉這個鍵。送出的文字可由 [`Engine::commit_text`] 取得。
     /// 放行的鍵也可能讓聯想詞消失（呼叫端應據此更新候選視窗）。
     pub fn process_key(&mut self, k: &KeyInput) -> bool {
+        let comma = self.mode.chinese && !k.shift && !k.ctrl && !k.alt && k.key == Key::Char(',');
+        if let Some(h) = self.comma_hold.take() {
+            let in_time = self.now().saturating_sub(h.ms) <= COMMA_TOGGLE_MS;
+            if comma && in_time && self.code.is_empty() && self.segments.get(h.idx).is_some_and(|s| s.text == "，") {
+                self.toggle_by_comma(h);
+                self.finish();
+                return true;
+            }
+            self.settle_comma(h);
+        }
         let action = self.decide(k);
+        let produces_comma = match &action {
+            Action::Output(s) => s == "，",
+            Action::Choose(_, _, Some(p)) => p == "，",
+            _ => false,
+        };
+        self.comma_gesture = comma && produces_comma;
         if action == Action::PassThrough {
             if self.panel == Panel::Assoc {
                 self.close_panel();
@@ -1522,6 +1798,7 @@ impl Engine {
             return false;
         }
         self.apply(action);
+        self.comma_gesture = false;
         true
     }
 }
@@ -1576,6 +1853,247 @@ mod tests {
 
     fn texts(e: &Engine) -> Vec<&str> {
         e.candidates().iter().map(|c| c.text.as_str()).collect()
+    }
+
+    /// 可手動推進的時鐘（Unix 毫秒）。
+    fn fake_clock() -> (Box<dyn Fn() -> u64>, std::rc::Rc<std::cell::Cell<u64>>) {
+        let t = std::rc::Rc::new(std::cell::Cell::new(1_700_000_000_000u64));
+        let c = t.clone();
+        (Box::new(move || c.get()), t)
+    }
+
+    // ---- 成語快打 ----
+
+    fn idiom_dict() -> Dict {
+        use crate::fcd::{IDIOM_CHAR_ID, IDIOM_ID};
+        let list = [
+            ("天下一家", 5, true, 2),
+            ("中文天下", 0, true, 3),
+            ("我行我素", 0, false, 1),
+            ("下筆千言", 0, false, 4),
+            ("台中天下", 0, false, 5),
+            ("不入虎穴，焉得虎子", 0, true, 6),
+        ];
+        let mut table = Vec::new();
+        let mut index = Vec::new();
+        for (t, f, m, n) in list {
+            let v = idiom::pack(f, m, n);
+            table.push((t.to_string(), v));
+            let mut seen = Vec::new();
+            for c in idiom::han_chars(t) {
+                if !seen.contains(&c) {
+                    seen.push(c);
+                    index.push((idiom::char_key(c, t), v));
+                }
+            }
+        }
+        crate::fcd::tests::sample_dict_ext(vec![(IDIOM_ID, table), (IDIOM_CHAR_ID, index)])
+    }
+
+    fn idiom_engine(preedit: bool) -> Engine {
+        let mut e = Engine::new(Arc::new(idiom_dict()));
+        e.set_options(Options { preedit, idiom: true, ..Options::default() });
+        e
+    }
+
+    #[test]
+    fn idiom_off_by_default() {
+        let mut e = Engine::new(Arc::new(idiom_dict()));
+        assert!(!e.options().idiom);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        assert!(!texts(&e).iter().any(|t| t.chars().count() >= 4));
+    }
+
+    #[test]
+    fn idiom_one_char_anywhere_replaces_it() {
+        let mut e = idiom_engine(true);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        assert!(e.is_association());
+        // 開頭符合的先，再來中間符合的；同等級依詞頻、主條、編號。
+        assert_eq!(texts(&e), ["天下一家", "中文天下", "台中天下"]);
+        assert_eq!(e.candidates()[0].kind, CandidateKind::Idiom);
+        assert_eq!(e.candidate_comment(0), "成語：Shift＋數字");
+        assert!(e.process_key(&KeyInput::shifted('@')));
+        assert_eq!(e.preedit(), "中文天下");
+        key(&mut e, Key::Escape);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "中文天下");
+    }
+
+    #[test]
+    fn idiom_prefix_only_option() {
+        let mut e = idiom_engine(true);
+        e.set_options(Options { idiom_prefix_only: true, ..e.options() });
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e), ["天下一家"]);
+    }
+
+    #[test]
+    fn idiom_two_chars_first_and_word_associations_kept() {
+        let mut e = idiom_engine(true);
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        // 第一頁：成語（最多 5 句）之後接一般聯想詞。
+        assert_eq!(texts(&e), ["台中天下", "灣", "北", "北市"]);
+        type_str(&mut e, "l");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "台中");
+        // 兩字「台中」符合的排在只有「中」符合的前面。
+        assert_eq!(texts(&e), ["台中天下", "中文天下", "文"]);
+        assert!(e.process_key(&KeyInput::shifted('!')));
+        assert_eq!(e.preedit(), "台中天下");
+    }
+
+    #[test]
+    fn idiom_replaces_only_part_of_a_word() {
+        let mut e = idiom_engine(true);
+        // 「今天」是一個詞（一段），成語只取代「天」。
+        type_str(&mut e, "onmk");
+        assert_eq!(texts(&e), ["侯", "今天"]);
+        assert!(e.process_key(&KeyInput::ch('2')));
+        assert_eq!(e.preedit(), "今天");
+        assert_eq!(texts(&e)[0], "天下一家");
+        assert!(e.process_key(&KeyInput::shifted('!')));
+        assert_eq!(e.preedit(), "今天下一家");
+    }
+
+    #[test]
+    fn idiom_after_commit_appends_rest() {
+        let mut e = idiom_engine(false);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "天");
+        // 已送出的字改不了：只列開頭符合的，選了送出剩下的部分。
+        assert_eq!(texts(&e), ["天下一家"]);
+        assert!(e.process_key(&KeyInput::shifted('!')));
+        assert_eq!(take(&mut e), "下一家");
+    }
+
+    #[test]
+    fn idiom_with_comma_matches_across_it() {
+        let mut e = idiom_engine(true);
+        e.set_options(Options { association: false, ..e.options() });
+        type_str(&mut e, "mf");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e), ["下筆千言", "天下一家", "中文天下", "台中天下"]);
+        assert!(idiom::find(&e.dict, "穴焉", true).iter().any(|f| f.text == "不入虎穴，焉得虎子"));
+    }
+
+    #[test]
+    fn idiom_not_in_password_fields() {
+        let mut e = idiom_engine(true);
+        e.set_private(true);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        assert!(!texts(&e).contains(&"天下一家"));
+    }
+
+    #[test]
+    fn double_comma_toggles_idiom_in_preedit() {
+        let mut e = m2();
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        assert!(e.process_key(&KeyInput::ch(',')));
+        assert_eq!(e.preedit(), "天，");
+        now.set(now.get() + 200);
+        assert!(e.process_key(&KeyInput::ch(',')));
+        assert_eq!(e.preedit(), "天");
+        assert!(e.options().idiom);
+        assert_eq!(e.take_idiom_toggle(), Some(true));
+        assert_eq!(e.take_idiom_toggle(), None);
+        // 再連按兩下關掉。
+        e.process_key(&KeyInput::ch(','));
+        e.process_key(&KeyInput::ch(','));
+        assert!(!e.options().idiom);
+        assert_eq!(e.take_idiom_toggle(), Some(false));
+        assert_eq!(e.preedit(), "天");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "天");
+    }
+
+    #[test]
+    fn slow_commas_type_two_commas() {
+        let mut e = m2();
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        e.process_key(&KeyInput::ch(','));
+        now.set(now.get() + COMMA_TOGGLE_MS + 1);
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(e.preedit(), "天，，");
+        assert!(!e.options().idiom);
+        assert_eq!(e.take_idiom_toggle(), None);
+    }
+
+    #[test]
+    fn double_comma_when_idle_outputs_nothing() {
+        let mut e = m2();
+        let (clock, _now) = fake_clock();
+        e.set_clock(clock);
+        assert!(e.process_key(&KeyInput::ch(',')));
+        // 組字區空的時候「，」先留在組字區等第二下。
+        assert_eq!(e.preedit(), "，");
+        assert_eq!(take(&mut e), "");
+        assert!(e.process_key(&KeyInput::ch(',')));
+        assert!(!e.is_composing());
+        assert_eq!(take(&mut e), "");
+        assert!(e.options().idiom);
+    }
+
+    #[test]
+    fn held_comma_goes_out_before_next_key() {
+        let mut e = m2();
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
+        e.process_key(&KeyInput::ch(','));
+        type_str(&mut e, "l");
+        assert_eq!(take(&mut e), "，");
+        assert_eq!(e.code(), "l");
+        key(&mut e, Key::Escape);
+        // 要放行的鍵（例如 Enter、Ctrl 組合鍵）：先送出「，」，鍵照樣放行。
+        e.process_key(&KeyInput::ch(','));
+        let ctrl_c = KeyInput { key: Key::Char('c'), shift: false, ctrl: true, alt: false };
+        assert!(e.test_key(&ctrl_c));
+        assert!(!e.process_key(&ctrl_c));
+        assert_eq!(take(&mut e), "，");
+        assert!(!e.is_composing());
+        // 時間到了也會送出。
+        e.process_key(&KeyInput::ch(','));
+        assert!(!e.tick());
+        now.set(now.get() + COMMA_TOGGLE_MS + 1);
+        assert!(e.tick());
+        assert_eq!(take(&mut e), "，");
+    }
+
+    #[test]
+    fn double_comma_without_preedit() {
+        let mut e = engine();
+        let (clock, _now) = fake_clock();
+        e.set_clock(clock);
+        type_str(&mut e, "mk");
+        // 頂字：「天」送出，「，」留著等第二下。
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "天");
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "");
+        assert!(!e.is_composing());
+        assert!(e.options().idiom);
+    }
+
+    #[test]
+    fn english_mode_commas_pass_through() {
+        let mut e = m2();
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert!(!e.process_key(&KeyInput::ch(',')));
+        assert!(!e.process_key(&KeyInput::ch(',')));
+        assert!(!e.options().idiom);
     }
 
     // ---- M1 打法 ----
@@ -1949,7 +2467,11 @@ mod tests {
         let mut e = engine();
         type_str(&mut e, "hqi");
         assert!(e.process_key(&KeyInput::ch(',')));
-        assert_eq!(take(&mut e), "我，");
+        // 「，」等看看有沒有第二下逗號（成語快打開關），下一個鍵時送出。
+        assert_eq!(take(&mut e), "我");
+        assert_eq!(e.preedit(), "，");
+        assert!(e.process_key(&KeyInput::ch('.')));
+        assert_eq!(take(&mut e), "，。");
         // 沒有候選時標點被吃掉、不輸出。
         type_str(&mut e, "zz");
         assert!(e.process_key(&KeyInput::ch(',')));
@@ -1960,10 +2482,20 @@ mod tests {
     #[test]
     fn idle_chinese_punctuation_and_passthrough() {
         let mut e = engine();
-        for (c, out) in [(',', "，"), ('.', "。"), ('[', "「"), ('^', "……"), ('@', "＠")] {
+        for (c, out) in [('.', "。"), ('[', "「"), ('^', "……"), ('@', "＠")] {
             assert!(e.process_key(&KeyInput::ch(c)));
             assert_eq!(take(&mut e), out);
         }
+        // 逗號：「，」先等第二下，時間到才送出。
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
+        assert!(e.process_key(&KeyInput::ch(',')));
+        assert_eq!(take(&mut e), "");
+        assert!(e.comma_pending());
+        now.set(now.get() + COMMA_TOGGLE_MS + 1);
+        assert!(e.tick());
+        assert_eq!(take(&mut e), "，");
+        assert!(!e.is_composing());
         // 半形模式：數字、大寫、空白放行。
         for k in [KeyInput::ch('1'), KeyInput::ch('A'), KeyInput::plain(Key::Space)] {
             assert!(!e.test_key(&k));
@@ -2106,9 +2638,16 @@ mod tests {
             for k in keys {
                 let snap = |e: &Engine| (e.preedit(), e.commit_text().to_string(), e.highlight(), e.candidates().len());
                 let before = snap(&e);
+                let pending = e.comma_pending();
                 let t = e.test_key(&k);
                 assert_eq!(before, snap(&e));
-                assert_eq!(t, e.process_key(&k), "{k:?}");
+                let p = e.process_key(&k);
+                // 等第二下逗號的「，」：任何鍵都先交給 process_key 送出「，」，之後才決定放不放行。
+                if pending {
+                    assert!(t, "{k:?}");
+                } else {
+                    assert_eq!(t, p, "{k:?}");
+                }
             }
         }
     }

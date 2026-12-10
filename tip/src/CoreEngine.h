@@ -59,8 +59,19 @@ public:
     void Reset() noexcept;
     // 組字區已選好的字放進待送出文字（丟掉打到一半的碼），其餘清掉。
     void Flush() noexcept;
-    // 目前的候選是聯想詞。
+    // 目前的候選是聯想詞（成語快打的成語也在裡面）。
     bool IsAssociation() const noexcept;
+    // 有「，」在等第二下逗號（連按兩下切換成語快打）：約 0.5 秒後要呼叫 Tick。
+    bool CommaPending() const noexcept;
+    // 時間到了，送出還在等的「，」；組字區或送出文字有變時回傳 true。
+    bool Tick() noexcept;
+    // 連按兩下逗號切換了成語快打：1 = 開、0 = 關、-1 = 沒有切換。
+    int TakeIdiomToggle() noexcept;
+    bool IdiomEnabled() const noexcept;
+    // 開關成語快打並存回使用者選項。
+    void SetIdiom(bool on) noexcept;
+    // 只存回使用者選項（引擎已經切換過時用）。
+    static void SaveIdiomOption(bool on) noexcept;
 
     uint32_t Mode() const noexcept;
     void SetMode(uint32_t mode) noexcept;

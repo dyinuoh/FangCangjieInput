@@ -61,6 +61,8 @@ const ID_SPEECH: i32 = 113;
 const ID_TONE_LABEL: i32 = 114;
 const ID_TONE: i32 = 115;
 const ID_CLEAR_SYMBOLS: i32 = 116;
+const ID_IDIOM: i32 = 117;
+const ID_IDIOM_PREFIX: i32 = 118;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -258,6 +260,8 @@ impl App {
         };
         check(ID_PREEDIT, settings::get(settings::PREEDIT) != 0);
         check(ID_ASSOC, settings::get(settings::ASSOCIATION) != 0);
+        check(ID_IDIOM, settings::get(settings::IDIOM) != 0);
+        check(ID_IDIOM_PREFIX, settings::get(settings::IDIOM_PREFIX_ONLY) != 0);
         check(ID_CHARFIRST, settings::get(settings::CHAR_FIRST) != 0);
         check(ID_LEARNING, settings::get(settings::LEARNING) != 0);
         check(ID_AUTOSTART, settings::autostart());
@@ -360,6 +364,8 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "輸入選項", group, 0, ID_OPTIONS_GROUP);
     create_child(hwnd, "BUTTON", "組字區（選好的字先留在組字區，按 Enter 才送出）", check, 0, ID_PREEDIT);
     create_child(hwnd, "BUTTON", "選字後顯示聯想詞（Shift＋數字選取）", check, 0, ID_ASSOC);
+    create_child(hwnd, "BUTTON", "成語快打：打一兩個字就列出成語（打字時連按兩下逗號鍵也能開關）", check, 0, ID_IDIOM);
+    create_child(hwnd, "BUTTON", "成語快打只打一個字時，只找以這個字開頭的成語", check, 0, ID_IDIOM_PREFIX);
     create_child(hwnd, "BUTTON", "單字全碼優先（完整單字碼的字排在詞前面）", check, 0, ID_CHARFIRST);
     create_child(hwnd, "BUTTON", "從我的選字學習（選字偏好、自動造詞、接續）", check, 0, ID_LEARNING);
     create_child(hwnd, "BUTTON", "登入 Windows 時啟動方倉助手", check, 0, ID_AUTOSTART);
@@ -487,11 +493,12 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 5 + (row + l.px(4)) * 4 + l.px(30) + row + l.px(8) + gap;
+    let opt_h = l.px(22) + row * 7 + (row + l.px(4)) * 4 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
-    for id in [ID_PREEDIT, ID_ASSOC, ID_CHARFIRST, ID_LEARNING, ID_AUTOSTART] {
-        place(id, inner, y, cw - 2 * inner, row);
+    for id in [ID_PREEDIT, ID_ASSOC, ID_IDIOM, ID_IDIOM_PREFIX, ID_CHARFIRST, ID_LEARNING, ID_AUTOSTART] {
+        let indent = if id == ID_IDIOM_PREFIX { l.px(18) } else { 0 };
+        place(id, inner + indent, y, cw - 2 * inner - indent, row);
         y += row;
     }
     let label_w = l.px(150);
@@ -554,6 +561,8 @@ fn on_option(hwnd: HWND, id: i32) {
     let ok = match id {
         ID_PREEDIT => settings::set(settings::PREEDIT, checked as u32),
         ID_ASSOC => settings::set(settings::ASSOCIATION, checked as u32),
+        ID_IDIOM => settings::set(settings::IDIOM, checked as u32),
+        ID_IDIOM_PREFIX => settings::set(settings::IDIOM_PREFIX_ONLY, checked as u32),
         ID_CHARFIRST => settings::set(settings::CHAR_FIRST, checked as u32),
         ID_LEARNING => settings::set(settings::LEARNING, checked as u32),
         ID_AUTOSTART => settings::set_autostart(checked),
@@ -839,14 +848,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 670 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 722 * dpi / 96 };
             0
         }
         WM_COMMAND => {
             let id = (wp & 0xffff) as i32;
             let code = ((wp >> 16) & 0xffff) as u32;
             match id {
-                ID_PREEDIT | ID_ASSOC | ID_CHARFIRST | ID_LEARNING | ID_AUTOSTART if code == BN_CLICKED => {
+                ID_PREEDIT | ID_ASSOC | ID_IDIOM | ID_IDIOM_PREFIX | ID_CHARFIRST | ID_LEARNING | ID_AUTOSTART
+                    if code == BN_CLICKED =>
+                {
                     on_option(hwnd, id)
                 }
                 ID_RULE | ID_TABLES | ID_QUICK if code == CBN_SELCHANGE => on_option(hwnd, id),
@@ -1030,7 +1041,7 @@ pub fn run(args: Args) -> i32 {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            800,
+            852,
             null_mut(),
             null_mut(),
             hinstance(),

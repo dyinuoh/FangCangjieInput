@@ -982,6 +982,50 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     commit();
     expect += L"我，";
 
+    // ---- 成語快打：連按兩下逗號開關 ----
+    {
+        auto pumpFor = [&](int ms) {
+            for (int i = 0; i < ms / 10; ++i) {
+                MSG msg;
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+        Check(GetTestOption(L"Idiom", 0) == 0, "成語快打預設關閉");
+        Check(press(VK_OEM_COMMA) == TRUE, "組字區空的時候單打逗號被吃掉（等第二下）");
+        Check(store->text == expect + L"，" && composing(), "「，」先留在組字區");
+        Check(press(VK_OEM_COMMA) == TRUE, "第二下逗號被吃掉");
+        Check(store->text == expect && !composing(), "連按兩下逗號不輸出文字");
+        Check(GetTestOption(L"Idiom", 0) == 1, "連按兩下逗號開啟成語快打並存回選項");
+        press('M');
+        press(VK_SPACE);  // 一
+        Check(store->text == expect + L"一" && composing(), "打「一」");
+        c = candidates();
+        Check(!c.empty() && c[0].size() >= 4 && c[0].find(L'一') != std::wstring::npos,
+              "選字後列出含「一」的成語");
+        const std::wstring idiom = c.empty() ? L"" : c[0];
+        Check(shifted('1') == TRUE && store->text == expect + idiom && composing(), "Shift+1 選成語，取代「一」");
+        commit();
+        expect += idiom;
+        Check(store->text == expect, "送出成語");
+        press(VK_OEM_COMMA);
+        press(VK_OEM_COMMA);
+        Check(GetTestOption(L"Idiom", 1) == 0 && store->text == expect, "再連按兩下逗號關閉成語快打");
+        // 只按一下：時間到了送出「，」。
+        press(VK_OEM_COMMA);
+        pumpFor(900);
+        Check(store->text == expect + L"，" && !composing(), "單打的逗號約 0.5 秒後送出");
+        expect += L"，";
+        // 只按一下就接著打別的鍵：「，」先送出。
+        press(VK_OEM_COMMA);
+        press(VK_OEM_PERIOD);
+        Check(store->text == expect + L"，。", "逗號之後接句號：「，。」");
+        expect += L"，。";
+    }
+
     // 中文模式下單打標點輸出中文標點（組字區是空的：直接送出）。
     press(VK_OEM_PERIOD);
     shifted(VK_OEM_1);   // :
@@ -1300,12 +1344,15 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
                       (info.dwStyle & TF_LBI_STYLE_BTN_BUTTON),
                   "中英按鈕同時是按鈕與選單（輸入指示器才會處理右鍵）");
             FakeMenu fm;
-            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 7 && fm.items[0].text == L"中文" &&
+            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 8 && fm.items[0].text == L"中文" &&
                       (fm.items[0].flags & TF_LBMENUF_CHECKED) && fm.items[2].text == L"打字發音" &&
-                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[3].flags & TF_LBMENUF_SEPARATOR) &&
-                      fm.items[4].text == L"符號面板…" && fm.items[6].text == L"發音設定…",
-                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、分隔線、符號面板、方倉助手、發音設定");
-            Check(found && SUCCEEDED(button->OnMenuSelect(fm.items[5].id)), "OnMenuSelect：方倉助手");
+                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[4].flags & TF_LBMENUF_SEPARATOR) &&
+                      fm.items[5].text == L"符號面板…" && fm.items[7].text == L"發音設定…",
+                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、成語快打、分隔線、符號面板、方倉助手、發音設定");
+            Check(fm.items.size() == 8 && fm.items[3].text.rfind(L"成語快打", 0) == 0 &&
+                      !(fm.items[3].flags & TF_LBMENUF_CHECKED),
+                  "右鍵選單的成語快打（目前關閉，未勾選）");
+            Check(found && fm.items.size() == 8 && SUCCEEDED(button->OnMenuSelect(fm.items[6].id)), "OnMenuSelect：方倉助手");
             m = sink.Take(1);
             Check(m.size() == 1 && m[0] == "1\topen\tsettings", "從系統選單選方倉助手也會請它開主視窗");
         }

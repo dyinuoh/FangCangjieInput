@@ -17,7 +17,7 @@ use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 7;
+pub const FC_ABI_VERSION: u32 = 8;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -55,6 +55,10 @@ pub const FC_OPT_LEARNING: u32 = 5;
 pub const FC_OPT_TABLES: u32 = 6;
 /// 簡易（速成）：1 = 開。
 pub const FC_OPT_QUICK: u32 = 7;
+/// 成語快打：1 = 開（預設關）。
+pub const FC_OPT_IDIOM: u32 = 8;
+/// 成語快打只用一個字比對時只找開頭：1 = 開（預設關，比對任何位置）。
+pub const FC_OPT_IDIOM_PREFIX_ONLY: u32 = 9;
 
 /// fc_engine_add_word 的結果。
 pub const FC_ADD_WORD_INVALID: i32 = 0;
@@ -289,10 +293,44 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
                 }
             }
             FC_OPT_QUICK => o.quick = value != 0,
+            FC_OPT_IDIOM => o.idiom = value != 0,
+            FC_OPT_IDIOM_PREFIX_ONLY => o.idiom_prefix_only = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
         1
+    })
+}
+
+/// 讀選項（FC_OPT_*）目前的值；未知的選項或 NULL 回傳 0。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_get_option(engine: *const FcEngine, option: u32) -> u32 {
+    guard(0, || {
+        let Some(e) = engine.as_ref() else { return 0 };
+        let o = e.0.options();
+        match option {
+            FC_OPT_PREEDIT => o.preedit as u32,
+            FC_OPT_ASSOCIATION => o.association as u32,
+            FC_OPT_WORD_RULE => match o.word_rule {
+                Rule::FirstLast4 => 1,
+                Rule::Rime5 => 2,
+            },
+            FC_OPT_CHAR_FIRST => o.char_first as u32,
+            FC_OPT_LEARNING => o.learning as u32,
+            FC_OPT_TABLES => match o.tables {
+                Tables::Cangjie3 => 1,
+                Tables::Cangjie5 => 2,
+                Tables::Main3Aux5 => 3,
+                Tables::Main5Aux3 => 4,
+            },
+            FC_OPT_QUICK => o.quick as u32,
+            FC_OPT_IDIOM => o.idiom as u32,
+            FC_OPT_IDIOM_PREFIX_ONLY => o.idiom_prefix_only as u32,
+            _ => 0,
+        }
     })
 }
 
@@ -458,6 +496,33 @@ pub unsafe extern "C" fn fc_engine_preedit_attrs(engine: *const FcEngine, buf: *
 #[no_mangle]
 pub unsafe extern "C" fn fc_engine_is_association(engine: *const FcEngine) -> i32 {
     guard(0, || engine.as_ref().map_or(0, |e| e.0.is_association() as i32))
+}
+
+/// 有「，」在等第二下逗號（連按兩下切換成語快打）時回傳 1：呼叫端約 0.5 秒後呼叫 [`fc_engine_tick`]。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_comma_pending(engine: *const FcEngine) -> i32 {
+    guard(0, || engine.as_ref().map_or(0, |e| e.0.comma_pending() as i32))
+}
+
+/// 時間到了：送出還在等第二下逗號的「，」。組字區或送出文字有變時回傳 1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_tick(engine: *mut FcEngine) -> i32 {
+    guard(0, || engine.as_mut().map_or(0, |e| e.0.tick() as i32))
+}
+
+/// 連按兩下逗號切換了成語快打時，取走新的狀態：1 = 開、0 = 關；沒有切換時回傳 -1。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_take_idiom_toggle(engine: *mut FcEngine) -> i32 {
+    guard(-1, || engine.as_mut().and_then(|e| e.0.take_idiom_toggle()).map_or(-1, i32::from))
 }
 
 /// 組字區文字（已選的字與游標處的字根）。
@@ -811,6 +876,15 @@ mod tests {
             assert_eq!(fc_engine_set_option(e, FC_OPT_TABLES, 5), 0);
             assert_eq!(fc_engine_set_option(e, FC_OPT_QUICK, 1), 1);
             assert_eq!(fc_engine_set_option(e, FC_OPT_QUICK, 0), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_IDIOM, 1), 1);
+            assert_eq!(fc_engine_get_option(e, FC_OPT_IDIOM), 1);
+            assert_eq!(fc_engine_get_option(e, FC_OPT_TABLES), 3);
+            assert_eq!(fc_engine_get_option(e, 99), 0);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_IDIOM_PREFIX_ONLY, 1), 1);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_IDIOM, 0), 1);
+            assert_eq!(fc_engine_comma_pending(e), 0);
+            assert_eq!(fc_engine_tick(e), 0);
+            assert_eq!(fc_engine_take_idiom_toggle(e), -1);
             // 換上快照（空的也可以）。
             let snap = write(&[(TableId::LastChoice3, vec![se("su", "已", 0)])], &[]).unwrap();
             let sd = fc_dict_open(snap.as_ptr(), snap.len());
@@ -846,6 +920,9 @@ mod tests {
             assert!(fc_dict_open_static(std::ptr::null(), 0).is_null());
             assert_eq!(fc_engine_set_option(std::ptr::null_mut(), FC_OPT_PREEDIT, 1), 0);
             fc_engine_flush(std::ptr::null_mut());
+            assert_eq!(fc_engine_comma_pending(std::ptr::null()), 0);
+            assert_eq!(fc_engine_tick(std::ptr::null_mut()), 0);
+            assert_eq!(fc_engine_take_idiom_toggle(std::ptr::null_mut()), -1);
             assert_eq!(fc_engine_preedit_caret(std::ptr::null()), 0);
             assert_eq!(fc_engine_preedit_attrs(std::ptr::null(), std::ptr::null_mut(), 0), 0);
             assert_eq!(fc_engine_is_association(std::ptr::null()), 0);

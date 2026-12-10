@@ -68,10 +68,15 @@ FcDict* LoadDictFromFile(const std::wstring& file) {
 
 // 使用者選項：HKCU\Software\FangCang 下的 DWORD 值（沒有設定就用預設值）。
 // 環境變數 FANGCANG_OPTIONS_KEY 可改用別的機碼（整合測試用，不受使用者自己的設定影響）。
-void ApplyUserOptions(FcEngine* e) {
+std::wstring OptionsKey() {
     wchar_t key[256] = L"Software\\FangCang";
     DWORD n = GetEnvironmentVariableW(L"FANGCANG_OPTIONS_KEY", key, ARRAYSIZE(key));
     if (n == 0 || n >= ARRAYSIZE(key)) wcscpy_s(key, L"Software\\FangCang");
+    return key;
+}
+
+void ApplyUserOptions(FcEngine* e) {
+    const std::wstring key = OptionsKey();
     static const struct {
         const wchar_t* name;
         uint32_t option;
@@ -83,10 +88,12 @@ void ApplyUserOptions(FcEngine* e) {
         {L"Learning", FC_OPT_LEARNING},
         {L"Tables", FC_OPT_TABLES},
         {L"Quick", FC_OPT_QUICK},
+        {L"Idiom", FC_OPT_IDIOM},
+        {L"IdiomPrefixOnly", FC_OPT_IDIOM_PREFIX_ONLY},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);
-        if (RegGetValueW(HKEY_CURRENT_USER, key, o.name, RRF_RT_REG_DWORD, nullptr, &v,
+        if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), o.name, RRF_RT_REG_DWORD, nullptr, &v,
                          &size) == ERROR_SUCCESS)
             fc_engine_set_option(e, o.option, v);
     }
@@ -279,6 +286,26 @@ void CoreEngine::Reset() noexcept { fc_engine_reset(engine_); }
 void CoreEngine::Flush() noexcept { fc_engine_flush(engine_); }
 
 bool CoreEngine::IsAssociation() const noexcept { return fc_engine_is_association(engine_) != 0; }
+
+bool CoreEngine::CommaPending() const noexcept { return fc_engine_comma_pending(engine_) != 0; }
+
+bool CoreEngine::Tick() noexcept { return fc_engine_tick(engine_) != 0; }
+
+int CoreEngine::TakeIdiomToggle() noexcept { return fc_engine_take_idiom_toggle(engine_); }
+
+bool CoreEngine::IdiomEnabled() const noexcept { return fc_engine_get_option(engine_, FC_OPT_IDIOM) != 0; }
+
+void CoreEngine::SetIdiom(bool on) noexcept {
+    fc_engine_set_option(engine_, FC_OPT_IDIOM, on ? 1 : 0);
+    SaveIdiomOption(on);
+}
+
+void CoreEngine::SaveIdiomOption(bool on) noexcept {
+    // 存回使用者選項，換程式、重開機都維持；方倉助手的設定頁讀同一個值。
+    const DWORD v = on ? 1 : 0;
+    const LSTATUS st = RegSetKeyValueW(HKEY_CURRENT_USER, OptionsKey().c_str(), L"Idiom", REG_DWORD, &v, sizeof(v));
+    if (st != ERROR_SUCCESS) LogF(L"儲存成語快打設定失敗：%ld", static_cast<long>(st));
+}
 
 PreeditState CoreEngine::PreeditDetail() const {
     PreeditState p;
