@@ -183,7 +183,10 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     candidateUi_ = new (std::nothrow) CandidateListUI(this, threadMgr_.Get());
 
     langBar_ = new (std::nothrow) LangBarButton(
-        [this]() -> uint32_t { return engine_ ? engine_->Mode() : 0; },
+        [this]() -> uint32_t {
+            if (!engine_) return 0;
+            return engine_->Mode() | (engine_->SimplifiedEnabled() ? kLangBarSimplified : 0);
+        },
         [this]() { ToggleChinese(compositionContext_.Get()); },
         [this]() { return ModeMenuItems(); }, [this](POINT pt) { ShowModeMenu(pt); },
         [this](UINT id) { RunModeMenuCommand(id); });
@@ -260,6 +263,8 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
         engine_->Reset();
         // 方倉助手可能改了選項或產生了新的使用者詞庫快照。
         engine_->SyncUserData();
+        // 打繁出簡可能在別的程式或設定頁切換過：更新「中／简」圖示。
+        if (langBar_) langBar_->Refresh();
     }
     speech_.Reload();
     ResetSpeechTracking();
@@ -532,7 +537,16 @@ void TextService::ToggleFullWidth() {
 }
 
 namespace {
-enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings, kMenuSymbolPanel, kMenuIdiom };
+enum ModeMenu : UINT {
+    kMenuChinese = 1,
+    kMenuFullWidth,
+    kMenuSpeech,
+    kMenuHelper,
+    kMenuSpeechSettings,
+    kMenuSymbolPanel,
+    kMenuIdiom,
+    kMenuSimplified
+};
 
 const wchar_t* HotkeyLabel(DWORD hotkey) {
     switch (hotkey) {
@@ -554,6 +568,7 @@ std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
                      speech_.options().enabled, false});
     items.push_back({kMenuIdiom, L"成語快打\t連按兩下 ,", engine_ && engine_->IdiomEnabled(), !engine_});
+    items.push_back({kMenuSimplified, L"打繁出簡", engine_ && engine_->SimplifiedEnabled(), !engine_});
     items.push_back({});
     items.push_back({kMenuSymbolPanel, L"符號面板…", false, !engine_});
     items.push_back({kMenuHelper, L"方倉助手（選項與使用者詞）…", false, false});
@@ -630,8 +645,26 @@ void TextService::RunModeMenuCommand(UINT cmd) {
             speech_.Say(SpeechKind::Mode, on ? L"成語快打開" : L"成語快打關", false);
         }
         break;
+    case kMenuSimplified: ToggleSimplified(); break;
     default: break;
     }
+}
+
+// ---- 打繁出簡 ----
+
+void TextService::ToggleSimplified() {
+    if (!engine_) return;
+    const bool on = !engine_->SimplifiedEnabled();
+    engine_->SetSimplified(on);
+    // 組字區裡的字立刻改用新的設定顯示（還沒送出的字照新設定送出）。
+    if (compositionContext_ && engine_->IsComposing()) {
+        HRESULT hr = UpdateDocument(compositionContext_.Get());
+        if (FAILED(hr)) LogF(L"切換打繁出簡後更新組字區失敗 0x%08lX", static_cast<unsigned long>(hr));
+    }
+    if (langBar_) langBar_->Refresh();
+    if (candidateUi_ && haveCaret_)
+        candidateUi_->window().ShowNotice(on ? L"打繁出簡：開" : L"打繁出簡：關", lastCaret_, lastCaretWnd_);
+    speech_.Say(SpeechKind::Mode, on ? L"打繁出簡開" : L"打繁出簡關", false);
 }
 
 // ---- 成語快打 ----
@@ -1012,6 +1045,9 @@ void TextService::AddWord(ITfContext* ctx) {
         break;
     case FC_ADD_WORD_PRIVATE:
         msg = L"密碼欄位不能加詞";
+        break;
+    case FC_ADD_WORD_SIMPLIFIED:
+        msg = L"「" + word + L"」含有簡體字，請用繁體加詞";
         break;
     default:
         msg = word.empty() ? L"加詞：先選取 2～8 個中文字，再按 Ctrl+Alt+="

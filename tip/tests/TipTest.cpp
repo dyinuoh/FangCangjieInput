@@ -1344,17 +1344,54 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
                       (info.dwStyle & TF_LBI_STYLE_BTN_BUTTON),
                   "中英按鈕同時是按鈕與選單（輸入指示器才會處理右鍵）");
             FakeMenu fm;
-            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 8 && fm.items[0].text == L"中文" &&
+            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 9 && fm.items[0].text == L"中文" &&
                       (fm.items[0].flags & TF_LBMENUF_CHECKED) && fm.items[2].text == L"打字發音" &&
-                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[4].flags & TF_LBMENUF_SEPARATOR) &&
-                      fm.items[5].text == L"符號面板…" && fm.items[7].text == L"發音設定…",
-                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、成語快打、分隔線、符號面板、方倉助手、發音設定");
-            Check(fm.items.size() == 8 && fm.items[3].text.rfind(L"成語快打", 0) == 0 &&
+                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[5].flags & TF_LBMENUF_SEPARATOR) &&
+                      fm.items[6].text == L"符號面板…" && fm.items[8].text == L"發音設定…",
+                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、成語快打、打繁出簡、分隔線、符號面板、方倉助手、發音設定");
+            Check(fm.items.size() == 9 && fm.items[3].text.rfind(L"成語快打", 0) == 0 &&
                       !(fm.items[3].flags & TF_LBMENUF_CHECKED),
                   "右鍵選單的成語快打（目前關閉，未勾選）");
-            Check(found && fm.items.size() == 8 && SUCCEEDED(button->OnMenuSelect(fm.items[6].id)), "OnMenuSelect：方倉助手");
+            Check(fm.items.size() == 9 && fm.items[4].text == L"打繁出簡" && !(fm.items[4].flags & TF_LBMENUF_CHECKED),
+                  "右鍵選單的打繁出簡（預設關閉，未勾選）");
+            Check(found && fm.items.size() == 9 && SUCCEEDED(button->OnMenuSelect(fm.items[7].id)), "OnMenuSelect：方倉助手");
             m = sink.Take(1);
             Check(m.size() == 1 && m[0] == "1\topen\tsettings", "從系統選單選方倉助手也會請它開主視窗");
+
+            // ---- 打繁出簡：右鍵選單開關（沒有快捷鍵） ----
+            auto buttonText = [&]() {
+                BSTR t = nullptr;
+                std::wstring r;
+                if (found && SUCCEEDED(button->GetText(&t)) && t) r = t;
+                SysFreeString(t);
+                return r;
+            };
+            Check(GetTestOption(L"Simplified", 9) == 9 && buttonText() == L"中", "打繁出簡預設關閉");
+            Check(menuCommand(L"8") && GetTestOption(L"Simplified", 0) == 1, "右鍵選單打開打繁出簡（寫回登錄）");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"mode", L"打繁出簡開"), "切換時唸「打繁出簡開」");
+            Check(buttonText() == L"简", "打繁出簡時中英按鈕顯示「简」");
+            press('H'); press('Q'); press('I'); press(VK_SPACE);
+            press('O'); press('A'); press('N'); press(VK_SPACE);
+            Check(store->text == expect + L"我们" && composing(), "組字區顯示簡體「我们」");
+            commit();
+            expect += L"我们";
+            m = sink.Take(1);
+            Check(store->text == expect && m.size() == 1 && m[0] == said(L"commit", L"我们"), "送出簡體「我们」");
+            FakeMenu fm2;
+            Check(found && SUCCEEDED(button->InitMenu(&fm2)) && fm2.items.size() == 9 &&
+                      (fm2.items[4].flags & TF_LBMENUF_CHECKED),
+                  "右鍵選單的打繁出簡打勾");
+            tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+            Check(buttonText() == L"简", "換焦點後仍是打繁出簡（設定存在登錄）");
+            Check(menuCommand(L"8") && GetTestOption(L"Simplified", 1) == 0, "再選一次關閉打繁出簡");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"mode", L"打繁出簡關") && buttonText() == L"中", "關閉後顯示「中」");
+            press('O'); press('A'); press('N'); press(VK_SPACE);
+            commit();
+            expect += L"們";
+            sink.Take(1);
+            Check(store->text == expect, "關閉後送出繁體「們」");
         }
         // ---- 符號面板：Ctrl+` 連上方倉助手，助手送回的符號由文字服務送出 ----
         {

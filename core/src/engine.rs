@@ -41,6 +41,7 @@ use crate::idiom::{self, Place};
 use crate::learn::{self, AddWord, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
 use crate::punct;
 use crate::radicals;
+use crate::t2s;
 use crate::wordcode::Rule;
 
 #[path = "sympanel.rs"]
@@ -171,6 +172,12 @@ pub struct Options {
     pub idiom: bool,
     /// 成語快打只用一個字比對時，只找以它開頭的成語（預設比對任何位置）。
     pub idiom_prefix_only: bool,
+    /// 打繁出簡：組字區、候選與送出的字轉成簡體（引擎裡仍是繁體，學習也記繁體）。
+    pub simplified: bool,
+    /// 打繁出簡時台灣用詞也換成大陸用詞（軟體→软件）。
+    pub tw_phrases: bool,
+    /// 打繁出簡時，候選的提示文字標出繁體原字。
+    pub show_traditional: bool,
 }
 
 impl Default for Options {
@@ -185,6 +192,9 @@ impl Default for Options {
             quick: false,
             idiom: false,
             idiom_prefix_only: false,
+            simplified: false,
+            tw_phrases: true,
+            show_traditional: true,
         }
     }
 }
@@ -318,6 +328,8 @@ pub struct Engine {
     commit: String,
     /// 最後送出的中文（最多兩字），組字區空的時候拿來找聯想詞。
     last_commit: String,
+    /// 打繁出簡：最後送出的幾個字（繁體，不限漢字），直接送出時當前文一起比對。
+    commit_ctx: String,
     user: UserData,
     clock: Box<dyn Fn() -> u64>,
     /// 還沒交給文字服務的學習記錄（每筆一行）。
@@ -406,6 +418,7 @@ impl Engine {
             panel: Panel::Closed,
             commit: String::new(),
             last_commit: String::new(),
+            commit_ctx: String::new(),
             user: UserData::default(),
             clock: Box::new(system_clock),
             journal: String::new(),
@@ -600,6 +613,9 @@ impl Engine {
             Some(t) => t.trim().to_string(),
             None => self.chosen_text(),
         };
+        if self.simplified_active() && t2s::first_simplified(&self.dict, &word).is_some() {
+            return AddWord::Simplified;
+        }
         let now = self.now();
         let dict = Arc::clone(&self.dict);
         let (r, ev) = self.user.add_manual(&dict, &word, now);
@@ -681,33 +697,116 @@ impl Engine {
 
     /// 組字區要顯示的文字：游標前的字、正在打的字根、游標後的字。
     pub fn preedit(&self) -> String {
+        let shown = self.display_segments();
         let mut s = String::new();
-        for seg in &self.segments[..self.cursor] {
-            s.push_str(&seg.text);
+        for t in &shown[..self.cursor] {
+            s.push_str(t);
         }
         s.push_str(&self.input_display());
-        for seg in &self.segments[self.cursor..] {
-            s.push_str(&seg.text);
+        for t in &shown[self.cursor..] {
+            s.push_str(t);
         }
         s
     }
 
     /// 組字區中游標的位置（UTF-16 單位）：在正在打的字根之後。
     pub fn preedit_caret(&self) -> usize {
-        let before: usize = self.segments[..self.cursor].iter().map(|s| s.text.encode_utf16().count()).sum();
+        let before: usize = self.display_segments()[..self.cursor].iter().map(|s| s.encode_utf16().count()).sum();
         before + self.input_display().encode_utf16().count()
+    }
+
+    // ---- 打繁出簡 ----
+
+    /// 打繁出簡開著，而且詞庫有轉換表。
+    pub fn simplified_active(&self) -> bool {
+        self.opts.simplified && t2s::available(&self.dict)
+    }
+
+    /// 要給使用者看的文字：打繁出簡時轉成簡體（單獨轉換，不看前後文）。
+    fn shown(&self, text: &str) -> String {
+        if self.simplified_active() {
+            t2s::convert_str(&self.dict, text, self.opts.tw_phrases)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// 組字區各段要顯示的文字。打繁出簡時整串一起轉（跨段的詞也對得到），再分回各段：
+    /// 字數不變的詞逐字分回，字數改變的詞（大陸用語，例如「部落格→博客」）整個算在開頭那段。
+    fn display_segments(&self) -> Vec<String> {
+        if !self.simplified_active() {
+            return self.segments.iter().map(|s| s.text.clone()).collect();
+        }
+        let all: String = self.segments.iter().map(|s| s.text.as_str()).collect();
+        let mut bounds = Vec::with_capacity(self.segments.len());
+        let mut acc = 0;
+        for seg in &self.segments {
+            bounds.push(acc);
+            acc += seg.text.chars().count();
+        }
+        let seg_of = |pos: usize| bounds.partition_point(|&b| b <= pos).saturating_sub(1);
+        let mut out = vec![String::new(); self.segments.len()];
+        for p in t2s::convert(&self.dict, &all, self.opts.tw_phrases) {
+            if p.out.chars().count() == p.end - p.start {
+                for (k, c) in p.out.chars().enumerate() {
+                    out[seg_of(p.start + k)].push(c);
+                }
+            } else {
+                out[seg_of(p.start)].push_str(&p.out);
+            }
+        }
+        out
+    }
+
+    /// 直接送出（不經組字區顯示）的文字要送出什麼：打繁出簡時連同前文一起比對後轉換。
+    fn commit_form(&self, text: &str) -> String {
+        if self.simplified_active() {
+            t2s::convert_after(&self.dict, &self.commit_ctx, text, self.opts.tw_phrases)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// 第 index 個候選要顯示的文字：打繁出簡時轉成簡體（符號照原樣）。
+    pub fn candidate_text(&self, index: usize) -> Option<String> {
+        let c = self.candidates().get(index)?;
+        if self.panel == Panel::Symbols || matches!(c.kind, CandidateKind::Symbol | CandidateKind::Category) {
+            return Some(c.text.clone());
+        }
+        Some(self.shown(&c.text))
+    }
+
+    /// 打繁出簡時，轉成簡體後重複的候選只留第一個（例如「頭髮」「頭發」都是「头发」）。
+    fn dedupe_shown(&self, items: &mut Vec<CandidateItem>) -> Vec<bool> {
+        let mut keep = vec![true; items.len()];
+        if !self.simplified_active() {
+            return keep;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for (i, c) in items.iter().enumerate() {
+            let s = self.shown(&c.text);
+            if seen.contains(&s) {
+                keep[i] = false;
+            } else {
+                seen.push(s);
+            }
+        }
+        let mut it = keep.iter();
+        items.retain(|_| *it.next().unwrap_or(&true));
+        keep
     }
 
     /// 組字區每個 UTF-16 單位的顯示屬性（ATTR_*），長度與 [`Engine::preedit`] 相同。
     pub fn preedit_attrs(&self) -> Vec<u8> {
         let mut v = Vec::new();
+        let shown = self.display_segments();
         let seg_attr = |i: usize| if self.panel == Panel::Segment(i) { ATTR_TARGET } else { ATTR_CONVERTED };
-        for (i, seg) in self.segments[..self.cursor].iter().enumerate() {
-            v.extend(std::iter::repeat(seg_attr(i)).take(seg.text.encode_utf16().count()));
+        for (i, t) in shown[..self.cursor].iter().enumerate() {
+            v.extend(std::iter::repeat(seg_attr(i)).take(t.encode_utf16().count()));
         }
         v.extend(std::iter::repeat(ATTR_INPUT).take(self.input_display().encode_utf16().count()));
-        for (i, seg) in self.segments.iter().enumerate().skip(self.cursor) {
-            v.extend(std::iter::repeat(seg_attr(i)).take(seg.text.encode_utf16().count()));
+        for (i, t) in shown.iter().enumerate().skip(self.cursor) {
+            v.extend(std::iter::repeat(seg_attr(i)).take(t.encode_utf16().count()));
         }
         v
     }
@@ -754,6 +853,19 @@ impl Engine {
 
     /// 候選的提示文字：字詞的倉頡字根（例如「竹手戈」）；聯想詞提示選取方式。
     pub fn candidate_comment(&self, index: usize) -> String {
+        let base = self.base_comment(index);
+        // 打繁出簡：簡體和繁體不同時，在提示前面標出繁體原字。
+        if self.opts.show_traditional && self.panel != Panel::Symbols {
+            if let (Some(c), Some(shown)) = (self.candidates().get(index), self.candidate_text(index)) {
+                if shown != c.text {
+                    return if base.is_empty() { c.text.clone() } else { format!("{}　{base}", c.text) };
+                }
+            }
+        }
+        base
+    }
+
+    fn base_comment(&self, index: usize) -> String {
         match self.candidates().get(index) {
             Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
             Some(c) if c.kind == CandidateKind::Idiom => "成語：Shift＋數字".to_string(),
@@ -775,6 +887,7 @@ impl Engine {
         self.cursor = 0;
         self.commit.clear();
         self.last_commit.clear();
+        self.commit_ctx.clear();
         self.run.clear();
         self.last_single = false;
         self.comma_hold = None;
@@ -791,6 +904,7 @@ impl Engine {
         self.finish_run();
         self.last_single = false;
         self.last_commit.clear();
+        self.commit_ctx.clear();
     }
 
     /// 以滑鼠或 UILess 介面選定第 index 個候選。成功回傳 true。
@@ -953,7 +1067,9 @@ impl Engine {
             self.panel = Panel::Closed;
             return;
         }
-        self.candidates = self.code_candidates(&self.code);
+        let mut cands = self.code_candidates(&self.code);
+        self.dedupe_shown(&mut cands);
+        self.candidates = cands;
         self.panel = if self.candidates.is_empty() { Panel::Closed } else { Panel::Code };
     }
 
@@ -994,6 +1110,9 @@ impl Engine {
             items.push(c);
             picks.push(Some(p));
         }
+        let keep = self.dedupe_shown(&mut items);
+        let mut it = keep.iter();
+        picks.retain(|_| *it.next().unwrap_or(&true));
         if !items.is_empty() {
             self.candidates = items;
             self.idiom_picks = picks;
@@ -1112,8 +1231,17 @@ impl Engine {
         at
     }
 
+    /// 直接送出 s（繁體）；打繁出簡時轉成簡體。
     fn push_commit(&mut self, s: &str) {
-        self.commit.push_str(s);
+        let out = self.commit_form(s);
+        self.push_commit_as(s, &out);
+    }
+
+    /// 送出：s 是引擎裡的繁體，out 是實際送出的文字。
+    fn push_commit_as(&mut self, s: &str, out: &str) {
+        self.commit.push_str(out);
+        let ctx: Vec<char> = self.commit_ctx.chars().chain(s.chars()).collect();
+        self.commit_ctx = ctx[ctx.len().saturating_sub(4)..].iter().collect();
         let tail = han_tail(s, 2);
         if tail.chars().count() == 2 || !s.chars().last().is_some_and(is_han) {
             self.last_commit = tail;
@@ -1126,6 +1254,8 @@ impl Engine {
 
     fn commit_segments(&mut self) {
         let text: String = self.segments.iter().map(|s| s.text.as_str()).collect();
+        // 組字區開著：送出的和組字區顯示的一樣；關著：連同前文一起轉。
+        let out = if self.opts.preedit { self.display_segments().concat() } else { self.commit_form(&text) };
         let segs = std::mem::take(&mut self.segments);
         self.cursor = 0;
         // 連打造詞：逐字打、彼此接續的字連成一串。組字區開著時，送出就是一串的結尾；
@@ -1144,19 +1274,20 @@ impl Engine {
             self.finish_run();
         }
         if !text.is_empty() {
-            self.push_commit(&text);
+            self.push_commit_as(&text, &out);
         }
     }
 
     /// 組字區超過上限時，最前面的字送出。
     fn enforce_limit(&mut self) {
         while self.preedit_chars() > MAX_PREEDIT_CHARS && self.segments.len() > 1 && self.cursor > 0 {
+            let out = self.display_segments().swap_remove(0);
             let seg = self.segments.remove(0);
             self.cursor -= 1;
             if let Panel::Segment(i) = self.panel {
                 self.panel = if i == 0 { Panel::Closed } else { Panel::Segment(i - 1) };
             }
-            self.push_commit(&seg.text);
+            self.push_commit_as(&seg.text, &out);
         }
     }
 
@@ -3374,5 +3505,142 @@ mod tests {
         assert_eq!(e.add_word(Some("中a")), AddWord::Invalid);
         e.set_private(true);
         assert_eq!(e.add_word(Some("天中")), AddWord::Private);
+    }
+
+    // ---- 打繁出簡 ----
+
+    fn t2s_engine(preedit: bool, extra: &[(char, &str, &str)]) -> Engine {
+        let mut rows = crate::t2s::tests::t2s_entries();
+        rows.extend(extra.iter().map(|(t, a, b)| (crate::t2s::key(*t, a, b), 0)));
+        let d = crate::fcd::tests::sample_dict_ext(vec![(crate::fcd::T2S_ID, rows)]);
+        let mut e = Engine::new(Arc::new(d));
+        e.set_options(Options { preedit, simplified: true, ..Options::default() });
+        e
+    }
+
+    #[test]
+    fn simplified_off_by_default() {
+        let o = Options::default();
+        assert!(!o.simplified);
+        assert!(o.tw_phrases && o.show_traditional);
+        let mut e = t2s_engine(true, &[]);
+        e.set_options(Options { simplified: false, ..Options::default() });
+        type_str(&mut e, "hion");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我們");
+        close_assoc(&mut e);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "我們");
+    }
+
+    #[test]
+    fn simplified_preedit_and_commit() {
+        let mut e = t2s_engine(true, &[]);
+        type_str(&mut e, "hion");
+        assert_eq!(e.candidate_text(0).as_deref(), Some("我们"));
+        assert_eq!(e.candidates()[0].text, "我們", "引擎裡仍是繁體");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "mubw");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "我们电脑");
+        assert_eq!(e.preedit_caret(), 4);
+        assert_eq!(e.preedit_attrs().len(), 4);
+        assert_eq!(e.chosen_text(), "我們電腦");
+        close_assoc(&mut e);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "我们电脑");
+    }
+
+    #[test]
+    fn simplified_comment_shows_traditional() {
+        let mut e = t2s_engine(true, &[]);
+        type_str(&mut e, "oan");
+        assert_eq!(e.candidate_text(0).as_deref(), Some("们"));
+        assert_eq!(e.candidate_comment(0), "們　人日弓");
+        let mut o = e.options();
+        o.show_traditional = false;
+        e.set_options(o);
+        assert_eq!(e.candidate_comment(0), "人日弓");
+        // 簡繁相同的字不標。
+        clear(&mut e);
+        e.set_options(Options { simplified: true, ..Options::default() });
+        type_str(&mut e, "hqi");
+        assert_eq!(e.candidate_comment(0), "竹手戈");
+    }
+
+    #[test]
+    fn simplified_dedupes_candidates() {
+        let mut e = t2s_engine(true, &[('s', "己", "已")]);
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e), ["已", "巳"], "「己」轉成「已」重複，只留一個");
+        let mut o = e.options();
+        o.simplified = false;
+        e.set_options(o);
+        assert_eq!(texts(&e), ["已", "己", "巳"]);
+    }
+
+    #[test]
+    fn simplified_without_preedit_uses_context() {
+        let mut e = t2s_engine(false, &[('s', "我們", "咱们")]);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "我");
+        type_str(&mut e, "oan");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "们", "前文「我」已送出，只取「們」對到的字");
+        // 前文與新字組成字數不變的詞時，取新字的部分。
+        let mut e = t2s_engine(false, &[('s', "我們", "我门")]);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        take(&mut e);
+        type_str(&mut e, "oan");
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "门");
+    }
+
+    #[test]
+    fn simplified_mainland_phrases_change_length() {
+        // 假的大陸用語：「台灣」→「臺」（字數變少），再轉成「台」。
+        let mut e = t2s_engine(true, &[('p', "台灣", "臺")]);
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "egcrf");
+        key(&mut e, Key::Space);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "台我");
+        assert_eq!(e.preedit_caret(), 2);
+        assert_eq!(e.preedit_attrs().len(), 2);
+        let mut o = e.options();
+        o.tw_phrases = false;
+        e.set_options(o);
+        assert_eq!(e.preedit(), "台湾我");
+        close_assoc(&mut e);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "台湾我");
+    }
+
+    #[test]
+    fn simplified_learning_stays_traditional() {
+        let mut e = t2s_engine(true, &[]);
+        type_str(&mut e, "oj");
+        key(&mut e, Key::Down);
+        key(&mut e, Key::Space);
+        let j = e.journal().to_string();
+        assert!(j.contains("午"), "{j}");
+        let mut e = t2s_engine(true, &[]);
+        type_str(&mut e, "oan");
+        assert_eq!(e.add_word(Some("我们")), AddWord::Simplified);
+        assert_eq!(e.add_word(Some("我們")), AddWord::Exists);
+    }
+
+    #[test]
+    fn simplified_association_is_converted() {
+        let mut e = t2s_engine(true, &[]);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        assert!(e.is_association());
+        let i = e.candidates().iter().position(|c| c.text == "們").expect("聯想詞有「們」");
+        assert_eq!(e.candidate_text(i).as_deref(), Some("们"));
     }
 }

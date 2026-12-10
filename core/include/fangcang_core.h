@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define FC_ABI_VERSION 8u
+#define FC_ABI_VERSION 9u
 
 #define FC_KEY_CHAR      1u  /* 可列印 ASCII（0x21–0x7E），放在 FcKey.ch */
 #define FC_KEY_SPACE     2u
@@ -52,12 +52,16 @@ extern "C" {
 #define FC_OPT_QUICK       7u  /* 簡易（速成）：1 = 開 */
 #define FC_OPT_IDIOM       8u  /* 成語快打：1 = 開（預設關） */
 #define FC_OPT_IDIOM_PREFIX_ONLY 9u  /* 成語快打只用一個字比對時只找開頭：1 = 開（預設關，比對任何位置） */
+#define FC_OPT_SIMPLIFIED  10u  /* 打繁出簡：組字區、候選與送出的字轉成簡體。1 = 開（預設關） */
+#define FC_OPT_TW_PHRASES  11u  /* 打繁出簡時台灣用詞也換成大陸用詞：1 = 開（預設開） */
+#define FC_OPT_SHOW_TRAD   12u  /* 打繁出簡時候選提示標出繁體原字：1 = 開（預設開） */
 
 /* fc_engine_add_word 的結果 */
 #define FC_ADD_WORD_INVALID 0  /* 不是 2～8 個漢字 */
 #define FC_ADD_WORD_ADDED   1
 #define FC_ADD_WORD_EXISTS  2  /* 本來就有這個詞 */
 #define FC_ADD_WORD_PRIVATE 3  /* 私密欄位，不加 */
+#define FC_ADD_WORD_SIMPLIFIED 4  /* 打繁出簡時含有簡體字，要用繁體加 */
 
 /* fc_engine_preedit_attrs 的值 */
 #define FC_ATTR_INPUT     0u  /* 正在打的字根 */
@@ -143,7 +147,7 @@ size_t fc_engine_preedit_attrs(const FcEngine *engine, uint8_t *buf, size_t cap)
 size_t fc_engine_commit(const FcEngine *engine, uint16_t *buf, size_t cap);
 void fc_engine_clear_commit(FcEngine *engine);
 
-/* 候選清單。index 為絕對位置。 */
+/* 候選清單。index 為絕對位置。打繁出簡時回傳轉換後的簡體（符號照原樣）。 */
 void fc_engine_page_info(const FcEngine *engine, FcPageInfo *out);
 size_t fc_engine_candidate(const FcEngine *engine, size_t index, uint16_t *buf, size_t cap);
 /* 目前的候選是聯想詞（以 Shift+數字選取）時回傳 1。成語快打的成語也在聯想詞清單裡。 */

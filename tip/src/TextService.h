@@ -94,6 +94,8 @@ private:
     Microsoft::WRL::ComPtr<ITfContext> FocusedContext() const;
     // 連按兩下逗號切換了成語快打：存設定、顯示提示、發音。
     void HandleIdiomToggle();
+    // 打繁出簡：右鍵選單切換。
+    void ToggleSimplified();
     // 等第二下逗號的計時器：時間到了送出「，」。
     void StartCommaTimer();
     void StopCommaTimer();

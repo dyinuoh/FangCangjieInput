@@ -29,6 +29,12 @@ pub const QUICK: (&str, u32) = ("Quick", 0);
 pub const IDIOM: (&str, u32) = ("Idiom", 0);
 /// 成語快打只用一個字比對時只找成語開頭（預設比對任何位置）。
 pub const IDIOM_PREFIX_ONLY: (&str, u32) = ("IdiomPrefixOnly", 0);
+/// 打繁出簡（輸入法工作列「中／英」右鍵選單也會切換這個值）。
+pub const SIMPLIFIED: (&str, u32) = ("Simplified", 0);
+/// 打繁出簡時台灣用詞也換成大陸用詞。
+pub const SIMPLIFIED_TW_PHRASES: (&str, u32) = ("SimplifiedTwPhrases", 1);
+/// 打繁出簡時候選提示標出繁體原字。
+pub const SIMPLIFIED_SHOW_TRAD: (&str, u32) = ("SimplifiedShowTrad", 1);
 
 // ---- 發音（文字服務讀前幾個決定何時送出；方倉助手讀其餘的決定怎麼唸）----
 /// 發音總開關（快捷鍵也會切換這個值）。

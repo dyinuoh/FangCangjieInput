@@ -18,16 +18,23 @@
 //! dictc import-symbols --unicode data/unicode --cldr data/cldr --categories data/symbols/categories.txt
 //!             --blocks-zh data/symbols/blocks-zh.tsv -o data/symbols.tsv
 //!     從 Unicode、CLDR 與自編分類表產生符號表資料（見 symbols.rs）。
+//! dictc import-opencc <OpenCC 的 data/dictionary 資料夾> -o data/t2s.tsv
+//!     打繁出簡的轉換表：從 OpenCC 的 TSCharacters、TSPhrases、TWVariants、TWVariantsRevPhrases、
+//!     TWPhrasesRev 取出，寫成 `層級<Tab>繁<Tab>簡`（層級見 fangcang_core::t2s）。
+//!     每個鍵只取第一個值；簡體在 BMP 以外的單字（多數字型顯示不出來）不收，保留繁體。
 //! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--extra data/cangjie-extra.tsv]
 //!             [--stem data/cangjie5-stem.tsv] [--words data/words.tsv] [--zhuyin data/zhuyin.tsv]
-//!             [--symbols data/symbols.tsv] [--idioms data/idioms.tsv] -o system.fcd
+//!             [--symbols data/symbols.tsv] [--idioms data/idioms.tsv] [--t2s data/t2s.tsv] -o system.fcd
 //!     --extra：手動補充的單字碼（格式同碼表），同時加入三代與五代碼表；碼表已有同碼同字的就略過。
 //!     --idioms：成語表（tools/idioms/import_idioms.py 產生）；編成成語表與字索引，全為漢字的成語也併入詞表。
+//!     --t2s：打繁出簡的轉換表（import-opencc 產生）；另由它與字頻算出簡體專用字表（手動加詞檢查用）。
 //!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表、注音表。
 //! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
 //! dictc type <system.fcd> "<碼> <碼> …"
 //!     模擬在組字區逐段打碼、按空白，印出組字區與聯想詞，檢查自動挑字用。
+//! dictc t2s <system.fcd> "<繁體文字>" [--tw 1]
+//!     打繁出簡：印出轉換結果（--tw 1 時也換大陸用語），檢查轉換表用。
 //! ```
 
 use std::collections::HashMap;
@@ -36,6 +43,7 @@ use std::process::ExitCode;
 
 use fangcang_core::fcd::{self, SourceEntry, TableId};
 use fangcang_core::idiom;
+use fangcang_core::t2s;
 use fangcang_core::derive::{quick_chars, CharCodes};
 use fangcang_core::learn::quick_table;
 use fangcang_core::Dict;
@@ -50,10 +58,12 @@ pub(crate) fn usage() -> String {
      dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
      dictc import-zhuyin <BPMFBase.txt> [--h1 heterophony1.list] [--h2 …] [--h3 …] [--mappings BPMFMappings.txt --freq phrase.occ] -o <zhuyin.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--extra <extra.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] [--idioms <idioms.tsv>] -o <system.fcd>\n  \
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--extra <extra.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] [--idioms <idioms.tsv>] [--t2s <t2s.tsv>] -o <system.fcd>\n  \
+     dictc import-opencc <OpenCC data/dictionary 資料夾> -o <t2s.tsv>\n  \
      dictc import-symbols --unicode <資料夾> --cldr <資料夾> --categories <categories.txt> [--blocks-zh <blocks-zh.tsv>] -o <symbols.tsv>\n  \
      dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
-       dictc type <system.fcd> \"<碼> <碼> …\""
+       dictc type <system.fcd> \"<碼> <碼> …\"\n  \
+     dictc t2s <system.fcd> \"<繁體文字>\" [--tw 1]"
         .to_string()
 }
 
@@ -493,6 +503,126 @@ fn idiom_tables(idioms: &[(String, u32, bool)], words: &[(String, u32)]) -> (Vec
     (table, index)
 }
 
+/// 讀 OpenCC 字典檔（`鍵<Tab>值 值…`），每個鍵只取第一個值。
+fn read_opencc(dir: &str, name: &str) -> Result<Vec<(String, Vec<String>)>> {
+    let path = format!("{dir}/{name}");
+    let mut v = Vec::new();
+    for (i, line) in read_text(&path)?.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (k, vals) = line.split_once('\t').ok_or_else(|| format!("{path} 第 {} 行格式錯誤：{line}", i + 1))?;
+        let vals: Vec<String> = vals.split(' ').filter(|x| !x.is_empty()).map(str::to_string).collect();
+        if k.is_empty() || vals.is_empty() {
+            return Err(format!("{path} 第 {} 行格式錯誤：{line}", i + 1));
+        }
+        v.push((k.to_string(), vals));
+    }
+    Ok(v)
+}
+
+/// 單字從 BMP 轉到 BMP 以外（例如「勣→𪟝」）：多數字型顯示不出來，不轉。
+fn tofu_risk(from: &str, to: &str) -> bool {
+    from.chars().count() == 1 && from.chars().all(|c| (c as u32) <= 0xFFFF) && to.chars().any(|c| (c as u32) > 0xFFFF)
+}
+
+/// OpenCC 字典 → `層級<Tab>繁<Tab>簡`。
+fn opencc_rows(dir: &str) -> Result<Vec<(char, String, String)>> {
+    let mut rows: Vec<(char, String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |rows: &mut Vec<(char, String, String)>, tag: char, from: &str, to: &str| {
+        if seen.insert((tag, from.to_string())) {
+            rows.push((tag, from.to_string(), to.to_string()));
+        }
+    };
+    // 第一階段：台灣字形 → 標準字形（詞、單字）。
+    for (k, v) in read_opencc(dir, "TWVariantsRevPhrases.txt")? {
+        add(&mut rows, t2s::TAG_VARIANT, &k, &v[0]);
+    }
+    for (std_form, tw_forms) in read_opencc(dir, "TWVariants.txt")? {
+        for tw in tw_forms {
+            if tw != std_form {
+                add(&mut rows, t2s::TAG_VARIANT, &tw, &std_form);
+            }
+        }
+    }
+    // 第一階段（選項）：台灣用詞 → 大陸用詞。
+    for (k, v) in read_opencc(dir, "TWPhrasesRev.txt")? {
+        add(&mut rows, t2s::TAG_TW_PHRASE, &k, &v[0]);
+    }
+    // 第二階段：繁 → 簡。詞保留原樣的也要收（例如「乾隆→乾隆」擋住逐字轉）；單字原樣的不必收。
+    for (k, v) in read_opencc(dir, "TSPhrases.txt")? {
+        add(&mut rows, t2s::TAG_TS, &k, &v[0]);
+    }
+    for (k, v) in read_opencc(dir, "TSCharacters.txt")? {
+        if v[0] != k && !tofu_risk(&k, &v[0]) {
+            add(&mut rows, t2s::TAG_TS, &k, &v[0]);
+        }
+    }
+    Ok(rows)
+}
+
+fn import_opencc(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
+    let dir = pos.first().ok_or_else(usage)?;
+    let out = opts.get("o").ok_or_else(usage)?;
+    let rows = opencc_rows(dir)?;
+    let mut s = String::new();
+    s.push_str("# 方倉輸入法打繁出簡轉換表：層級<Tab>繁<Tab>簡\n");
+    s.push_str("# 層級：v 台灣字形→標準字形、p 台灣用詞→大陸用詞（選項）、s 繁→簡（見 core/src/t2s.rs）\n");
+    s.push_str("# 由 tools/dictc import-opencc 從 OpenCC 字典產生，來源與授權見 data/LICENSES.md\n");
+    for (t, a, b) in &rows {
+        s.push_str(&format!("{t}\t{a}\t{b}\n"));
+    }
+    fs::write(out, s).map_err(|e| format!("寫入 {out} 失敗：{e}"))?;
+    for t in [t2s::TAG_VARIANT, t2s::TAG_TW_PHRASE, t2s::TAG_TS] {
+        eprintln!("{t}：{} 筆", rows.iter().filter(|r| r.0 == t).count());
+    }
+    eprintln!("已寫入 {out}");
+    Ok(())
+}
+
+/// 讀 `層級<Tab>繁<Tab>簡`。
+fn read_t2s(path: &str) -> Result<Vec<(char, String, String)>> {
+    let mut v = Vec::new();
+    for (i, line) in read_text(path)?.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || format!("{path} 第 {} 行格式錯誤：{line}", i + 1);
+        let f: Vec<&str> = line.split('\t').collect();
+        let tag = match f.first().map(|t| t.chars().collect::<Vec<_>>()) {
+            Some(t) if t.len() == 1 && [t2s::TAG_VARIANT, t2s::TAG_TW_PHRASE, t2s::TAG_TS].contains(&t[0]) => t[0],
+            _ => return Err(bad()),
+        };
+        if f.len() != 3 || f[1].is_empty() || f[2].is_empty() || f[1].chars().count() > t2s::MAX_KEY_CHARS {
+            return Err(bad());
+        }
+        v.push((tag, f[1].to_string(), f[2].to_string()));
+    }
+    Ok(v)
+}
+
+/// 轉換表的文字表條目；另加簡體專用字（轉換結果裡、本身不是繁體字、字頻為 0 的字）。
+fn t2s_table(rows: &[(char, String, String)], lexicon: &[(String, u32)]) -> Vec<(String, u32)> {
+    let mut v: Vec<(String, u32)> = rows.iter().map(|(t, a, b)| (t2s::key(*t, a, b), 0)).collect();
+    let used: std::collections::HashSet<&str> =
+        lexicon.iter().filter(|(_, f)| *f > 0).map(|(t, _)| t.as_str()).collect();
+    let trad: std::collections::HashSet<&str> =
+        rows.iter().filter(|r| r.0 == t2s::TAG_TS).map(|r| r.1.as_str()).collect();
+    let mut simp: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|(t, a, b)| *t == t2s::TAG_TS && a.chars().count() == 1 && b.chars().count() == 1 && a != b)
+        .filter(|(_, _, b)| !trad.contains(b.as_str()) && !used.contains(b.as_str()))
+        .map(|(_, a, b)| (b.as_str(), a.as_str()))
+        .collect();
+    simp.sort();
+    simp.dedup_by(|x, y| x.0 == y.0);
+    v.extend(simp.into_iter().map(|(b, a)| (t2s::key(t2s::TAG_SIMPLIFIED, b, a), 0)));
+    v
+}
+
 fn build(opts: &HashMap<String, String>) -> Result<()> {
     let out = opts.get("o").ok_or_else(usage)?;
     let mut words = match opts.get("words") {
@@ -588,6 +718,11 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
     if let Some(p) = opts.get("symbols") {
         texts.extend(symbols::read_tsv(p)?);
     }
+    if let Some(p) = opts.get("t2s") {
+        let rows = read_t2s(p)?;
+        let table = t2s_table(&rows, &texts[0].1);
+        texts.push((fcd::T2S_ID, table));
+    }
     let bytes = fcd::write_ext(&tables, &texts, 0).map_err(|e| format!("編譯失敗：{e}"))?;
     // 寫出前先用讀取端驗證一次。
     let dict = Dict::from_bytes(&bytes).map_err(|e| format!("編譯結果驗證失敗：{e}"))?;
@@ -604,6 +739,16 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
             "成語表：{} 筆、字索引 {} 筆",
             dict.text_entries(fcd::IDIOM_ID).len(),
             dict.text_entries(fcd::IDIOM_CHAR_ID).len()
+        );
+    }
+    if opts.contains_key("t2s") {
+        let n = |tag: char| dict.text_entries(fcd::T2S_ID).iter().filter(|(k, _)| k.starts_with(tag)).count();
+        eprintln!(
+            "打繁出簡：字形 {}、大陸用語 {}、繁簡 {}、簡體專用字 {}",
+            n(t2s::TAG_VARIANT),
+            n(t2s::TAG_TW_PHRASE),
+            n(t2s::TAG_TS),
+            n(t2s::TAG_SIMPLIFIED)
         );
     }
     if opts.contains_key("symbols") {
@@ -686,6 +831,22 @@ fn simulate(pos: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// 打繁出簡：轉換一串文字，檢查轉換表用。
+fn convert_text(pos: &[String], opts: &HashMap<String, String>) -> Result<()> {
+    let (path, text) = match pos {
+        [p, t] => (p, t),
+        _ => return Err(usage()),
+    };
+    let bytes = fs::read(path).map_err(|e| format!("讀取 {path} 失敗：{e}"))?;
+    let dict = Dict::from_bytes(&bytes).map_err(|e| format!("{path}：{e}"))?;
+    let tw = opts.get("tw").is_some_and(|v| v != "0");
+    println!("{}", t2s::convert_str(&dict, text, tw));
+    if let Some(c) = t2s::first_simplified(&dict, text) {
+        println!("（含簡體專用字：{c}）");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
@@ -696,9 +857,11 @@ fn main() -> ExitCode {
             "import-words" => import_words(&opts),
             "import-zhuyin" => import_zhuyin(&pos, &opts),
             "import-symbols" => symbols::import(&opts),
+            "import-opencc" => import_opencc(&pos, &opts),
             "build" => build(&opts),
             "lookup" => lookup(&pos, &opts),
             "type" => simulate(&pos),
+            "t2s" => convert_text(&pos, &opts),
             _ => Err(usage()),
         }),
         None => Err(usage()),
