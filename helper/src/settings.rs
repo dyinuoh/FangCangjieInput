@@ -35,6 +35,8 @@ pub const SIMPLIFIED: (&str, u32) = ("Simplified", 0);
 pub const SIMPLIFIED_TW_PHRASES: (&str, u32) = ("SimplifiedTwPhrases", 1);
 /// 打繁出簡時候選提示標出繁體原字。
 pub const SIMPLIFIED_SHOW_TRAD: (&str, u32) = ("SimplifiedShowTrad", 1);
+/// 中英切換鍵：0 = 單按 Shift；1 = 單按 Caps Lock（Shift＋Caps Lock 為大寫鎖定）。
+pub const TOGGLE_KEY: (&str, u32) = ("ToggleKey", 0);
 
 // ---- 發音（文字服務讀前幾個決定何時送出；方倉助手讀其餘的決定怎麼唸）----
 /// 發音總開關（快捷鍵也會切換這個值）。

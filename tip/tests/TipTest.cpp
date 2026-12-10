@@ -1509,6 +1509,100 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         Check(!c.empty() && c[0] == L"的", "簡易模式：hi 的首選是「的」");
         press(VK_ESCAPE);
         SetTestOption(L"Quick", 0);
+
+        // ---- 中英切換鍵改成 Caps Lock（選項 ToggleKey = 1）----
+        {
+            SetTestOption(L"ToggleKey", 1);
+            SetEnvironmentVariableW(L"FANGCANG_TEST_CAPS_RESTORE", L"0");
+            tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+            const auto conv = [&]() { return readCompartment(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION); };
+            const auto restores = [&]() {
+                wchar_t b[32] = L"";
+                GetEnvironmentVariableW(L"FANGCANG_TEST_CAPS_RESTORE", b, ARRAYSIZE(b));
+                return wcstoul(b, nullptr, 10);
+            };
+            const auto setCaps = [&](bool on) {
+                BYTE ks[256];
+                GetKeyboardState(ks);
+                ks[VK_CAPITAL] = on ? 1 : 0;
+                SetKeyboardState(ks);
+            };
+            // 模擬系統：按下 Caps Lock 時大寫鎖定先切換，再把按鍵交給輸入法。
+            // 回傳放開是否被吃掉；被吃掉時輸入法會補送一次 Caps Lock，這裡照樣把大寫鎖定關回去。
+            const auto capsDown = [&]() {
+                BYTE ks[256];
+                GetKeyboardState(ks);
+                ks[VK_CAPITAL] ^= 1;
+                SetKeyboardState(ks);
+                BOOL a = TRUE, b = TRUE;
+                keys->OnTestKeyDown(context.Get(), VK_CAPITAL, 0, &a);
+                keys->OnKeyDown(context.Get(), VK_CAPITAL, 0, &b);
+                return a == FALSE && b == FALSE;
+            };
+            const auto capsUp = [&]() {
+                const unsigned long before = restores();
+                BOOL testUp = FALSE, up = FALSE;
+                keys->OnTestKeyUp(context.Get(), VK_CAPITAL, 0, &testUp);
+                if (testUp) keys->OnKeyUp(context.Get(), VK_CAPITAL, 0, &up);
+                if (restores() != before) setCaps(false);
+                return testUp && up;
+            };
+            const auto tapCaps = [&]() {
+                const bool downPassed = capsDown();
+                return downPassed && capsUp();
+            };
+            setCaps(false);
+            const unsigned long r0 = restores();
+            Check(tapCaps() && conv() == 0, "單按 Caps Lock 切到英文，放開被吃掉");
+            Check(restores() == r0 + 1 && !(GetKeyState(VK_CAPITAL) & 1), "切換後補送 Caps Lock，大寫鎖定維持關閉");
+            Check(press('A') == FALSE, "英文模式放行字母");
+            Check(!tapShift() && conv() == 0, "切換鍵是 Caps Lock 時，單按 Shift 不切換");
+            Check(tapCaps() && conv() == kNative && restores() == r0 + 2, "再按一次 Caps Lock 回到中文");
+            press('A');
+            Check(composing(), "打了一碼");
+            Check(tapCaps() && store->text == expect + L"a" && !composing() && conv() == 0,
+                  "組字中按 Caps Lock：打到一半的碼當英文送出，切到英文");
+            expect += L"a";
+            tapCaps();
+            Check(conv() == kNative, "回到中文");
+
+            // Shift+Caps Lock：照系統原本的大寫鎖定，中英不變。
+            const unsigned long r1 = restores();
+            SetShift(true);
+            const bool shiftCapsDown = capsDown();
+            SetShift(false);  // 會把大寫鎖定清掉，重設回來
+            setCaps(true);
+            Check(shiftCapsDown && !capsUp() && conv() == kNative && restores() == r1 && (GetKeyState(VK_CAPITAL) & 1),
+                  "Shift+Caps Lock 打開大寫鎖定、不切換中英");
+            Check(press('A') == FALSE && !composing(), "大寫鎖定開著時，中文模式的字母放行（打英文大寫）");
+            // 大寫鎖定開著時單按 Caps Lock：關掉大寫鎖定，不切換。
+            Check(!tapCaps() && conv() == kNative && restores() == r1 && !(GetKeyState(VK_CAPITAL) & 1),
+                  "大寫鎖定開著時按 Caps Lock 只關掉大寫鎖定");
+
+            // Caps Lock 按著時按了別的鍵：不切換。
+            capsDown();
+            press('B');
+            Check(!capsUp() && conv() == kNative, "Caps Lock+B 之後放開不切換");
+            setCaps(false);
+            // 按住不放（自動重複）只算一次。
+            capsDown();
+            BOOL rep = FALSE;
+            keys->OnTestKeyDown(context.Get(), VK_CAPITAL, 0x40000000, &rep);
+            keys->OnKeyDown(context.Get(), VK_CAPITAL, 0x40000000, &rep);
+            Check(capsUp() && conv() == 0, "按住 Caps Lock 不放，放開時切換一次");
+            tapCaps();
+            Check(conv() == kNative, "回到中文");
+
+            // 切換鍵改回 Shift：Caps Lock 照系統原本的行為。
+            SetTestOption(L"ToggleKey", 0);
+            tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+            const unsigned long r2 = restores();
+            Check(!tapCaps() && conv() == kNative && restores() == r2, "切換鍵是 Shift 時 Caps Lock 不切換");
+            setCaps(false);
+            Check(tapShift() && conv() == 0, "切換鍵改回 Shift 後單按 Shift 切換");
+            tapShift();
+            SetEnvironmentVariableW(L"FANGCANG_TEST_CAPS_RESTORE", nullptr);
+        }
         Check(SUCCEEDED(tip->Deactivate()) && store->text == expect, "再次停用");
     }
     std::printf("       最後文件：%s\n", Utf8(store->text).c_str());

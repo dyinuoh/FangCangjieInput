@@ -113,6 +113,9 @@ private:
     uint64_t userGeneration_ = 0;
 };
 
+// 讀一個使用者選項（HKCU\Software\FangCang 或 FANGCANG_OPTIONS_KEY 下的 DWORD），沒有設定時回傳 def。
+DWORD ReadUserOption(const wchar_t* name, DWORD def) noexcept;
+
 // 把 Windows 虛擬鍵碼轉成引擎的按鍵（以美式鍵盤配置取字元）；
 // 純修飾鍵等不該交給引擎的鍵回傳 false。
 bool TranslateVirtualKey(WPARAM vk, FcKey* out) noexcept;

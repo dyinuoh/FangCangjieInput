@@ -102,6 +102,21 @@ void ApplyUserOptions(FcEngine* e) {
     }
 }
 
+}  // namespace
+
+DWORD ReadUserOption(const wchar_t* name, DWORD def) noexcept {
+    try {
+        DWORD v = 0, size = sizeof(v);
+        if (RegGetValueW(HKEY_CURRENT_USER, OptionsKey().c_str(), name, RRF_RT_REG_DWORD, nullptr, &v, &size) ==
+            ERROR_SUCCESS)
+            return v;
+    } catch (...) {
+    }
+    return def;
+}
+
+namespace {
+
 BOOL CALLBACK InitDict(PINIT_ONCE, PVOID, PVOID*) {
     if (fc_abi_version() != FC_ABI_VERSION) {
         Log(L"fangcang-core ABI 版本不符");
