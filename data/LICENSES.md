@@ -12,6 +12,7 @@
 | `cangjie5.tsv` 的頻率欄 | 小麥注音 `phrase.occ`，同上 | MIT，同上 | 單字頻率 |
 | `cangjie5-stem.tsv` | rime-cangjie `cangjie5.stem.dict.yaml`（commit `fcb3d7dd`，SHA-256 `a1520835…bbd49b8a`）；惜緣製作、佛振修訂的倉頡五代構詞碼表 | 同上 | 構詞碼表：算詞碼時取代單字碼 |
 | `idioms.tsv` | 中華民國教育部（Ministry of Education, R.O.C.）。《成語典》（版本編號：2020_20260929）網址：https://dict.idioms.moe.edu.tw/ 。由[國語辭典公眾授權網](https://language.moe.gov.tw/001/Upload/Files/site_content/M0001/respub/dict_idiomsdict_download.html)下載的文字資料庫 `dict_idioms_2020_20260929.zip`（SHA-256 `33dc230c…ad2850e`） | 創用CC 姓名標示-禁止改作 臺灣 3.0 版（https://creativecommons.org/licenses/by-nd/3.0/tw/legalcode ），並依《成語典》使用說明（全文見 `licenses/moe-idioms-usage.pdf`，散布時須完整附上）。只取「成語」欄的詞目，一字未改，未轉簡化字，不含釋義等其他內容 | 成語快打：成語表與字索引；全為漢字的成語也併入詞表 |
+| `t2s.tsv` | [OpenCC](https://github.com/BYVoid/OpenCC)（開放中文轉換，作者 Carbo Kuo 與貢獻者）正式版 ver.1.4.2（commit `025f371d`）的字典 `data/dictionary/`：`TSCharacters.txt`（SHA-256 `737c21c6…f1e5d925`）、`TSPhrases.txt`（`362fa1b9…7c06cb1f`）、`TWVariants.txt`（`e187278e…9e95a6a5`）、`TWVariantsRevPhrases.txt`（`5ebfb4bd…cd371256`）、`TWPhrasesRev.txt`（`2c139693…1caaf4bd`） | Apache-2.0，全文見 `licenses/OpenCC-Apache-2.0.txt`。方倉的修改：改成 `層級<Tab>繁<Tab>簡` 格式（`dictc import-opencc`），每個鍵只取第一個值，`TWVariants` 反向使用，簡體在 BMP 以外的單字與繁簡相同的單字不收 | 打繁出簡：繁→簡轉換表；編譯時另由它與字頻算出簡體專用字表（手動加詞檢查用） |
 | `cangjie-extra.tsv` | 方倉專案自編：Frank 指定的罕用字倉頡碼（目前 2 字：㝱、𠟃，為《成語典》用字） | 與本專案同為 GPL-3.0-or-later | 補充三代與五代碼表沒收的字（`dictc build --extra`） |
 | `zhuyin.tsv` | 小麥注音 `Source/Data/BPMFBase.txt`（commit `34fad820`，SHA-256 `0acea111…ccae29bd`）、`heterophony1.list`／`2`／`3`（`dd56ab4c…6942fcd5`、`164e7ed7…bb852a53`、`8be3f37f…68a32cd9`）、`BPMFMappings.txt`（`0972cc95…a7801a78`），加上 `phrase.occ` 的詞頻 | MIT，同上 | 打字發音的「唸注音」：每字的讀音與常用程度 |
 
@@ -31,6 +32,17 @@ cargo run --release -p dictc -- import-words --freq phrase.occ -o data/words.tsv
 - 只取碼為 a–z 的條目（17,578 行）；ibus 表中的標點符號條目不收（標點選單屬於 M1）。
 - 頻率為該字在 phrase.occ 中的單字次數；查不到的字（多為罕用字與簡化字）為 0，排在同碼的有頻率字之後。
 - 同碼同字的重複條目在編譯 system.fcd 時合併，實際收錄 17,570 筆。
+
+## 打繁出簡轉換表的產生方式
+
+```powershell
+# 從 OpenCC ver.1.4.2 的 data/dictionary 取上列五個檔案放進 data/opencc/（不放進版本庫）
+cargo run --release -p dictc -- import-opencc data/opencc -o data/t2s.tsv
+```
+
+- 層級 `v`（台灣字形→標準字形）1,167 筆、`p`（台灣用詞→大陸用詞）810 筆、`s`（繁→簡）3,509 筆。
+- 簡體在 BMP 以外的 219 個單字（例如「勣→𪟝」）不收，打繁出簡時保留繁體。
+- 檢查轉換結果：`dictc t2s build\data\system.fcd "頭髮很乾" [--tw 1]`。
 
 ## 程式使用的第三方元件
 

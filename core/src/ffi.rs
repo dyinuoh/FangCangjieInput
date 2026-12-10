@@ -17,7 +17,7 @@ use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 8;
+pub const FC_ABI_VERSION: u32 = 9;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -59,12 +59,19 @@ pub const FC_OPT_QUICK: u32 = 7;
 pub const FC_OPT_IDIOM: u32 = 8;
 /// 成語快打只用一個字比對時只找開頭：1 = 開（預設關，比對任何位置）。
 pub const FC_OPT_IDIOM_PREFIX_ONLY: u32 = 9;
+/// 打繁出簡：1 = 開（預設關）。組字區、候選與送出的字轉成簡體。
+pub const FC_OPT_SIMPLIFIED: u32 = 10;
+/// 打繁出簡時台灣用詞也換成大陸用詞：1 = 開（預設開）。
+pub const FC_OPT_TW_PHRASES: u32 = 11;
+/// 打繁出簡時候選提示標出繁體原字：1 = 開（預設開）。
+pub const FC_OPT_SHOW_TRAD: u32 = 12;
 
 /// fc_engine_add_word 的結果。
 pub const FC_ADD_WORD_INVALID: i32 = 0;
 pub const FC_ADD_WORD_ADDED: i32 = 1;
 pub const FC_ADD_WORD_EXISTS: i32 = 2;
 pub const FC_ADD_WORD_PRIVATE: i32 = 3;
+pub const FC_ADD_WORD_SIMPLIFIED: i32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -295,6 +302,9 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
             FC_OPT_QUICK => o.quick = value != 0,
             FC_OPT_IDIOM => o.idiom = value != 0,
             FC_OPT_IDIOM_PREFIX_ONLY => o.idiom_prefix_only = value != 0,
+            FC_OPT_SIMPLIFIED => o.simplified = value != 0,
+            FC_OPT_TW_PHRASES => o.tw_phrases = value != 0,
+            FC_OPT_SHOW_TRAD => o.show_traditional = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
@@ -329,6 +339,9 @@ pub unsafe extern "C" fn fc_engine_get_option(engine: *const FcEngine, option: u
             FC_OPT_QUICK => o.quick as u32,
             FC_OPT_IDIOM => o.idiom as u32,
             FC_OPT_IDIOM_PREFIX_ONLY => o.idiom_prefix_only as u32,
+            FC_OPT_SIMPLIFIED => o.simplified as u32,
+            FC_OPT_TW_PHRASES => o.tw_phrases as u32,
+            FC_OPT_SHOW_TRAD => o.show_traditional as u32,
             _ => 0,
         }
     })
@@ -439,6 +452,7 @@ pub unsafe extern "C" fn fc_engine_add_word(engine: *mut FcEngine, text: *const 
             AddWord::Exists => FC_ADD_WORD_EXISTS,
             AddWord::Invalid => FC_ADD_WORD_INVALID,
             AddWord::Private => FC_ADD_WORD_PRIVATE,
+            AddWord::Simplified => FC_ADD_WORD_SIMPLIFIED,
         }
     })
 }
@@ -584,7 +598,7 @@ pub unsafe extern "C" fn fc_engine_page_info(engine: *const FcEngine, out: *mut 
     })
 }
 
-/// 第 index 個候選（絕對位置，從 0 起算）；超出範圍回傳 0。
+/// 第 index 個候選（絕對位置，從 0 起算）；超出範圍回傳 0。打繁出簡時是轉換後的簡體。
 ///
 /// # Safety
 /// 同 fc_engine_preedit。
@@ -598,7 +612,7 @@ pub unsafe extern "C" fn fc_engine_candidate(
     guard(0, || {
         engine
             .as_ref()
-            .and_then(|e| e.0.candidates().get(index).map(|c| write_utf16(&c.text, buf, cap)))
+            .and_then(|e| e.0.candidate_text(index).map(|t| write_utf16(&t, buf, cap)))
             .unwrap_or(0)
     })
 }

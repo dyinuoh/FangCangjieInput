@@ -14,6 +14,7 @@ pub mod ffi;
 pub mod punct;
 pub mod radicals;
 pub mod symbols;
+pub mod t2s;
 pub mod wordcode;
 
 pub use engine::{CandidateItem, Engine, Key, KeyInput, Mode};

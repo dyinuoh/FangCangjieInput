@@ -6,11 +6,15 @@
 #include <msctf.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace fc {
+
+// getMode 回傳值中，FC_MODE_* 以外的旗標：打繁出簡開著（圖示顯示「简」）。
+constexpr uint32_t kLangBarSimplified = 0x100;
 
 // 右鍵選單的一項；id 為 0 表示分隔線。
 struct LangBarMenuItem {
@@ -59,6 +63,7 @@ public:
 private:
     ~LangBarButton();
     bool Chinese() const;
+    bool Simplified() const;
 
     LONG ref_ = 1;
     std::function<uint32_t()> getMode_;

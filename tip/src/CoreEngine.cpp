@@ -90,6 +90,9 @@ void ApplyUserOptions(FcEngine* e) {
         {L"Quick", FC_OPT_QUICK},
         {L"Idiom", FC_OPT_IDIOM},
         {L"IdiomPrefixOnly", FC_OPT_IDIOM_PREFIX_ONLY},
+        {L"Simplified", FC_OPT_SIMPLIFIED},
+        {L"SimplifiedTwPhrases", FC_OPT_TW_PHRASES},
+        {L"SimplifiedShowTrad", FC_OPT_SHOW_TRAD},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);
@@ -305,6 +308,19 @@ void CoreEngine::SaveIdiomOption(bool on) noexcept {
     const DWORD v = on ? 1 : 0;
     const LSTATUS st = RegSetKeyValueW(HKEY_CURRENT_USER, OptionsKey().c_str(), L"Idiom", REG_DWORD, &v, sizeof(v));
     if (st != ERROR_SUCCESS) LogF(L"儲存成語快打設定失敗：%ld", static_cast<long>(st));
+}
+
+bool CoreEngine::SimplifiedEnabled() const noexcept {
+    return fc_engine_get_option(engine_, FC_OPT_SIMPLIFIED) != 0;
+}
+
+void CoreEngine::SetSimplified(bool on) noexcept {
+    fc_engine_set_option(engine_, FC_OPT_SIMPLIFIED, on ? 1 : 0);
+    // 存回使用者選項，換程式、重開機都維持；方倉助手的設定頁讀同一個值。
+    const DWORD v = on ? 1 : 0;
+    const LSTATUS st =
+        RegSetKeyValueW(HKEY_CURRENT_USER, OptionsKey().c_str(), L"Simplified", REG_DWORD, &v, sizeof(v));
+    if (st != ERROR_SUCCESS) LogF(L"儲存打繁出簡設定失敗：%ld", static_cast<long>(st));
 }
 
 PreeditState CoreEngine::PreeditDetail() const {

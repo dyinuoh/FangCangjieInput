@@ -58,6 +58,8 @@ pub const ZHUYIN_ID: u32 = 36;
 pub const IDIOM_ID: u32 = 37;
 /// 系統詞庫：字到成語的索引（「字\u{1f}成語」→ 排序值）。成語快打比對任意位置用。
 pub const IDIOM_CHAR_ID: u32 = 38;
+/// 系統詞庫：打繁出簡的轉換表（「層級代號＋繁\u{1f}簡」→ 0，見 [`crate::t2s`]）。
+pub const T2S_ID: u32 = 39;
 /// 使用者快照：最近使用的符號（符號 → 最後使用的 Unix 秒）。
 pub const RECENT_SYMBOLS_ID: u32 = 46;
 /// 使用者快照：符號表的偏好（例如 "tone" → 偏好膚色 0–5）。
@@ -459,6 +461,11 @@ impl Dict {
     /// 檔頭的 stamp（快照產生的 Unix 秒；系統詞庫為 0）。
     pub fn stamp(&self) -> u32 {
         self.stamp
+    }
+
+    /// 詞庫有沒有這張文字表。
+    pub fn has_text_table(&self, id: u32) -> bool {
+        self.text_section(id).is_some()
     }
 
     fn text_section(&self, id: u32) -> Option<&Section> {

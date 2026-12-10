@@ -47,7 +47,7 @@ try {
         cargo build --release --quiet -p dictc
         if ($LASTEXITCODE -ne 0) { return }
         New-Item -ItemType Directory -Force (Join-Path $root 'build\data') | Out-Null
-        & (Join-Path $root 'target\release\dictc.exe') build --cangjie3 data\cangjie3.tsv --cangjie5 data\cangjie5.tsv --extra data\cangjie-extra.tsv --stem data\cangjie5-stem.tsv --words data\words.tsv --zhuyin data\zhuyin.tsv --symbols data\symbols.tsv --idioms data\idioms.tsv -o build\data\system.fcd
+        & (Join-Path $root 'target\release\dictc.exe') build --cangjie3 data\cangjie3.tsv --cangjie5 data\cangjie5.tsv --extra data\cangjie-extra.tsv --stem data\cangjie5-stem.tsv --words data\words.tsv --zhuyin data\zhuyin.tsv --symbols data\symbols.tsv --idioms data\idioms.tsv --t2s data\t2s.tsv -o build\data\system.fcd
     }
 
     Invoke-Step '建置方倉助手 FangCang.exe' {

@@ -72,6 +72,10 @@ public:
     void SetIdiom(bool on) noexcept;
     // 只存回使用者選項（引擎已經切換過時用）。
     static void SaveIdiomOption(bool on) noexcept;
+    // 打繁出簡（組字區、候選與送出的字轉成簡體）。
+    bool SimplifiedEnabled() const noexcept;
+    // 開關打繁出簡並存回使用者選項。
+    void SetSimplified(bool on) noexcept;
 
     uint32_t Mode() const noexcept;
     void SetMode(uint32_t mode) noexcept;
