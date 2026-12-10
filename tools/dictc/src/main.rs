@@ -18,8 +18,10 @@
 //! dictc import-symbols --unicode data/unicode --cldr data/cldr --categories data/symbols/categories.txt
 //!             --blocks-zh data/symbols/blocks-zh.tsv -o data/symbols.tsv
 //!     從 Unicode、CLDR 與自編分類表產生符號表資料（見 symbols.rs）。
-//! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--stem data/cangjie5-stem.tsv]
-//!             [--words data/words.tsv] [--zhuyin data/zhuyin.tsv] [--symbols data/symbols.tsv] -o system.fcd
+//! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--extra data/cangjie-extra.tsv]
+//!             [--stem data/cangjie5-stem.tsv] [--words data/words.tsv] [--zhuyin data/zhuyin.tsv]
+//!             [--symbols data/symbols.tsv] -o system.fcd
+//!     --extra：手動補充的單字碼（格式同碼表），同時加入三代與五代碼表；碼表已有同碼同字的就略過。
 //!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表、注音表。
 //! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
@@ -46,7 +48,7 @@ pub(crate) fn usage() -> String {
      dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
      dictc import-zhuyin <BPMFBase.txt> [--h1 heterophony1.list] [--h2 …] [--h3 …] [--mappings BPMFMappings.txt --freq phrase.occ] -o <zhuyin.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] -o <system.fcd>\n  \
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--extra <extra.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] -o <system.fcd>\n  \
      dictc import-symbols --unicode <資料夾> --cldr <資料夾> --categories <categories.txt> [--blocks-zh <blocks-zh.tsv>] -o <symbols.tsv>\n  \
      dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
        dictc type <system.fcd> \"<碼> <碼> …\""
@@ -454,11 +456,22 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         Some(p) => read_stems(p)?,
         None => Vec::new(),
     };
+    // 手動補充的單字碼：碼表來源沒收的字（例如成語用到的罕用字），三代、五代都加。
+    let extra = match opts.get("extra") {
+        Some(p) => read_tsv(p)?,
+        None => Vec::new(),
+    };
     let mut tables = Vec::new();
     let mut lexicon: Vec<(String, u32)> = Vec::new();
     for (name, id) in [("cangjie3", TableId::Cangjie3), ("cangjie5", TableId::Cangjie5)] {
         let Some(p) = opts.get(name) else { continue };
-        let chars = read_tsv(p)?;
+        let mut chars = read_tsv(p)?;
+        let add: Vec<SourceEntry> = extra
+            .iter()
+            .filter(|e| !chars.iter().any(|c| c.text == e.text && c.code == e.code))
+            .cloned()
+            .collect();
+        chars.extend(add);
         // 構詞碼表是依五代碼編的：三代只套用三五代碼相同的字。
         let stem_entries: Vec<SourceEntry> = stems
             .iter()
