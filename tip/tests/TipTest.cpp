@@ -984,7 +984,7 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     commit();
     expect += L"我.";
 
-    // 半形時 Ctrl＋符號鍵直接打中文標點（傳統倉頡的做法）。
+    // 半形時 Ctrl＋符號鍵直接打中文標點或全形符號（傳統倉頡的做法）。
     {
         auto ctrlPunct = [&](WPARAM vk) {
             SetCtrl(true);
@@ -995,7 +995,12 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         Check(ctrlPunct(VK_OEM_COMMA) == TRUE && ctrlPunct(VK_OEM_7) == TRUE, "半形時 Ctrl+, Ctrl+' 被吃掉");
         Check(store->text == expect + L"，、" && !composing(), "Ctrl+, Ctrl+' 送出「，、」");
         expect += L"，、";
-        Check(ctrlPunct(VK_OEM_MINUS) == FALSE, "Ctrl+- 放行");
+        SetShift(true);
+        Check(ctrlPunct('8') == TRUE, "Ctrl+Shift+8 被吃掉");
+        SetShift(false);
+        Check(store->text == expect + L"＊" && !composing(), "Ctrl+Shift+8 送出「＊」");
+        expect += L"＊";
+        Check(ctrlPunct('C') == FALSE, "Ctrl+C 放行");
     }
 
     // 以下中文標點在全形模式。

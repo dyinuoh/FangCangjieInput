@@ -383,7 +383,7 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "候選字旁標出繁體原字", check, 0, ID_SIMPLIFIED_TRAD);
     create_child(hwnd, "BUTTON", "單字全碼優先（完整單字碼的字排在詞前面）", check, 0, ID_CHARFIRST);
     create_child(hwnd, "BUTTON", "從我的選字學習（選字偏好、自動造詞、接續）", check, 0, ID_LEARNING);
-    create_child(hwnd, "BUTTON", "Ctrl＋符號鍵打中文標點（Ctrl+, →，  Ctrl+. →。  Ctrl+' →、，半形時也能用）", check, 0, ID_CTRL_PUNCT);
+    create_child(hwnd, "BUTTON", "Ctrl＋符號鍵打中文標點或全形符號（Ctrl+, →，  Ctrl+' →、  Ctrl+Shift+8 →＊，半形時也能用）", check, 0, ID_CTRL_PUNCT);
     create_child(hwnd, "BUTTON", "登入 Windows 時啟動方倉助手", check, 0, ID_AUTOSTART);
     let dropdown = (CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
     create_child(hwnd, "STATIC", "輸入方式：", 0, 0, ID_QUICK_LABEL);

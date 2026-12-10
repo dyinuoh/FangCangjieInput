@@ -55,7 +55,7 @@ extern "C" {
 #define FC_OPT_SIMPLIFIED  10u  /* 打繁出簡：組字區、候選與送出的字轉成簡體。1 = 開（預設關） */
 #define FC_OPT_TW_PHRASES  11u  /* 打繁出簡時台灣用詞也換成大陸用詞：1 = 開（預設開） */
 #define FC_OPT_SHOW_TRAD   12u  /* 打繁出簡時候選提示標出繁體原字：1 = 開（預設開） */
-#define FC_OPT_CTRL_PUNCT  13u  /* 中文模式 Ctrl＋符號鍵送出中文標點：1 = 開（預設開） */
+#define FC_OPT_CTRL_PUNCT  13u  /* 中文模式 Ctrl＋符號鍵送出中文標點／全形符號：1 = 開（預設開） */
 
 /* fc_engine_add_word 的結果 */
 #define FC_ADD_WORD_INVALID 0  /* 不是 2～8 個漢字 */

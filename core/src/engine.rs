@@ -178,7 +178,7 @@ pub struct Options {
     pub tw_phrases: bool,
     /// 打繁出簡時，候選的提示文字標出繁體原字。
     pub show_traditional: bool,
-    /// 中文模式 Ctrl＋符號鍵送出中文標點（例如 Ctrl+, →「，」），半形模式也能直接打中文標點。
+    /// 中文模式 Ctrl＋符號鍵送出中文標點或全形符號（Ctrl+, →「，」、Ctrl+Shift+8 →「＊」），半形模式也能用。
     pub ctrl_punct: bool,
 }
 
@@ -1582,11 +1582,11 @@ impl Engine {
         }
     }
 
-    /// 中文模式 Ctrl＋符號鍵（不含 Alt）要送出的中文標點；不適用時 None。
+    /// 中文模式 Ctrl＋符號鍵（不含 Alt）要送出的中文標點或全形符號；不適用時 None。
     fn ctrl_punct(&self, k: &KeyInput) -> Option<String> {
         match k.key {
             Key::Char(c) if k.ctrl && !k.alt && self.mode.chinese && self.opts.ctrl_punct => {
-                punct::ctrl_punct(c).map(str::to_string)
+                punct::ctrl_punct(c)
             }
             _ => None,
         }
@@ -2778,9 +2778,14 @@ mod tests {
             assert_eq!(take(&mut e), out);
         }
         assert!(!e.comma_pending());
-        // 沒有中文標點對應的鍵、Ctrl+Alt、Ctrl＋字母照樣放行。
+        // 沒有中文標點對應的符號送全形。
+        for (k, out) in [(ctrl_shift('*'), "＊"), (ctrl_shift('@'), "＠"), (ctrl('-'), "－"), (ctrl('/'), "／")] {
+            assert!(e.process_key(&k), "{k:?}");
+            assert_eq!(take(&mut e), out);
+        }
+        // Ctrl+`、Ctrl＋字母或數字、Ctrl+Alt 照樣放行。
         let ctrl_alt = KeyInput { key: Key::Char(','), shift: false, ctrl: true, alt: true };
-        for k in [ctrl('-'), ctrl('='), ctrl('/'), ctrl('`'), ctrl('c'), ctrl('1'), ctrl_alt] {
+        for k in [ctrl('`'), ctrl('c'), ctrl('1'), ctrl_alt] {
             assert!(!e.test_key(&k), "{k:?}");
         }
         // 打碼中：頂字。

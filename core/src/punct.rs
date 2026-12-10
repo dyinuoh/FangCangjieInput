@@ -26,12 +26,15 @@ pub fn chinese_punct(c: char) -> Option<&'static str> {
     })
 }
 
-/// 中文模式 Ctrl＋符號鍵送出的中文標點（傳統倉頡的做法，半形模式也能直接打中文標點）。
-/// 只收有中文標點對應的鍵，Ctrl+- Ctrl+= Ctrl+/ 等常用快捷鍵照樣放行。
-pub fn ctrl_punct(c: char) -> Option<&'static str> {
+/// 中文模式 Ctrl＋符號鍵送出的字（傳統倉頡的做法，半形模式也能直接打全形符號）：
+/// 有中文標點對應的送中文標點（Ctrl+' 是「、」），其餘符號送全形（Ctrl+Shift+8 →「＊」）。
+/// 字母、數字、空白與 `（符號表裡開符號面板）不算。
+pub fn ctrl_punct(c: char) -> Option<String> {
     match c {
-        '\'' => Some("、"),
-        _ => chinese_punct(c),
+        '\'' => Some("、".into()),
+        '`' => None,
+        _ if c.is_ascii_punctuation() => Some(chinese_punct(c).map_or_else(|| to_full_width(c).to_string(), str::to_string)),
+        _ => None,
     }
 }
 
@@ -69,10 +72,12 @@ mod tests {
         assert_eq!(to_full_width('~'), '～');
         assert_eq!(to_full_width(' '), '　');
         assert_eq!(to_full_width('我'), '我');
-        assert_eq!(ctrl_punct(','), Some("，"));
-        assert_eq!(ctrl_punct('\''), Some("、"));
-        assert_eq!(ctrl_punct('-'), None);
-        assert_eq!(ctrl_punct('/'), None);
+        assert_eq!(ctrl_punct(',').as_deref(), Some("，"));
+        assert_eq!(ctrl_punct('\'').as_deref(), Some("、"));
+        assert_eq!(ctrl_punct('*').as_deref(), Some("＊"));
+        assert_eq!(ctrl_punct('-').as_deref(), Some("－"));
+        assert_eq!(ctrl_punct('`'), None);
+        assert_eq!(ctrl_punct('1'), None);
     }
 
     #[test]

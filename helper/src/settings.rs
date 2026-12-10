@@ -37,7 +37,7 @@ pub const SIMPLIFIED_TW_PHRASES: (&str, u32) = ("SimplifiedTwPhrases", 1);
 pub const SIMPLIFIED_SHOW_TRAD: (&str, u32) = ("SimplifiedShowTrad", 1);
 /// 中英切換鍵：0 = 單按 Shift；1 = 單按 Caps Lock（Shift＋Caps Lock 為大寫鎖定）。
 pub const TOGGLE_KEY: (&str, u32) = ("ToggleKey", 0);
-/// 中文模式 Ctrl＋符號鍵送出中文標點（Ctrl+, →，）。
+/// 中文模式 Ctrl＋符號鍵送出中文標點或全形符號（Ctrl+, →，、Ctrl+Shift+8 →＊）。
 pub const CTRL_PUNCT: (&str, u32) = ("CtrlPunct", 1);
 
 // ---- 發音（文字服務讀前幾個決定何時送出；方倉助手讀其餘的決定怎麼唸）----
