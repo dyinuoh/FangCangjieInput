@@ -1,0 +1,5 @@
+# 方倉輸入法 手動補充的單字倉頡碼：碼<Tab>字<Tab>頻率
+# 碼表來源（ibus cangjie3、rime cangjie5）沒收的字，由 Frank 指定的碼；dictc build --extra 同時加入三代與五代碼表。
+# 㝱：十女中弓；𠟃：廿戈中弓（成語典用字，2026-12-10）
+jvln	㝱	0
+tiln	𠟃	0

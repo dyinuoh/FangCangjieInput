@@ -11,6 +11,7 @@
 | `cangjie5.tsv` 的碼與字 | [rime-cangjie](https://github.com/rime/rime-cangjie) `cangjie5.base.dict.yaml`（commit `fcb3d7dd`，SHA-256 `0b7a8017…97772799`）；單字碼表《五倉世紀》原出 chinesecj.com | 檔頭標「License: GPL」；repo 的 LICENSE 為 LGPL-3.0（全文見 `licenses/rime-cangjie-LGPL-3.0.txt`），原檔頭見 `licenses/cangjie5-rime-header.txt` | 倉頡五代單字碼表 |
 | `cangjie5.tsv` 的頻率欄 | 小麥注音 `phrase.occ`，同上 | MIT，同上 | 單字頻率 |
 | `cangjie5-stem.tsv` | rime-cangjie `cangjie5.stem.dict.yaml`（commit `fcb3d7dd`，SHA-256 `a1520835…bbd49b8a`）；惜緣製作、佛振修訂的倉頡五代構詞碼表 | 同上 | 構詞碼表：算詞碼時取代單字碼 |
+| `cangjie-extra.tsv` | 方倉專案自編：Frank 指定的罕用字倉頡碼（目前 2 字：㝱、𠟃，為《成語典》用字） | 與本專案同為 GPL-3.0-or-later | 補充三代與五代碼表沒收的字（`dictc build --extra`） |
 | `zhuyin.tsv` | 小麥注音 `Source/Data/BPMFBase.txt`（commit `34fad820`，SHA-256 `0acea111…ccae29bd`）、`heterophony1.list`／`2`／`3`（`dd56ab4c…6942fcd5`、`164e7ed7…bb852a53`、`8be3f37f…68a32cd9`）、`BPMFMappings.txt`（`0972cc95…a7801a78`），加上 `phrase.occ` 的詞頻 | MIT，同上 | 打字發音的「唸注音」：每字的讀音與常用程度 |
 
 ## 產生方式
