@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 標點與全形轉換。
 
-/// 中文模式下 ASCII 標點鍵對應的中文標點。沒列出的鍵輸出全形字元。
+/// 中文全形模式下 ASCII 標點鍵對應的中文標點。沒列出的鍵輸出全形字元；半形模式輸出原字元。
 pub fn chinese_punct(c: char) -> Option<&'static str> {
     Some(match c {
         ',' => "，",

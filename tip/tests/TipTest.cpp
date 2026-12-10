@@ -975,6 +975,18 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     Check(windowVisible() && !candidates().empty(), "送出後顯示聯想詞");
     Check(press(VK_LEFT) == FALSE && !windowVisible(), "放行的鍵讓聯想詞消失");
 
+    // 半形（預設）：符號鍵輸出半形。沒在組字時放行，組字中頂字放入半形標點。
+    Check(press(VK_OEM_PERIOD) == FALSE && shifted(VK_OEM_1) == FALSE && press(VK_OEM_4) == FALSE,
+          "半形時沒在組字的標點放行");
+    press('H'); press('Q'); press('I');
+    Check(press(VK_OEM_PERIOD) == TRUE, "半形時組字中標點被吃掉");
+    Check(store->text == expect + L"我." && composing(), "半形頂字：「我」與「.」進組字區");
+    commit();
+    expect += L"我.";
+
+    // 以下中文標點在全形模式。
+    Check(shifted(VK_SPACE) == TRUE, "Shift+空白切到全形");
+
     // 頂字：組字中打標點，反白的字與標點都進組字區。
     press('H'); press('Q'); press('I');
     Check(press(VK_OEM_COMMA) == TRUE, "組字中標點被吃掉");
@@ -1026,7 +1038,7 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         expect += L"，。";
     }
 
-    // 中文模式下單打標點輸出中文標點（組字區是空的：直接送出）。
+    // 中文全形模式下單打標點輸出中文標點（組字區是空的：直接送出）。
     press(VK_OEM_PERIOD);
     shifted(VK_OEM_1);   // :
     shifted('1');        // !
@@ -1036,6 +1048,7 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     press(VK_OEM_4);     // [
     expect += L"『「";
     Check(store->text == expect, "引號：『「");
+    Check(shifted(VK_SPACE) == TRUE, "Shift+空白切回半形");
 
     // 沒在組字時放行的鍵。
     Check(press(VK_SPACE) == FALSE && press(VK_BACK) == FALSE && press(VK_RETURN) == FALSE,

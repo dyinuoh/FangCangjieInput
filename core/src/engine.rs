@@ -29,7 +29,7 @@
 //! 詞碼只用主碼表算）。簡易（速成）模式下，單字碼是主碼表的首碼加尾碼，
 //! 詞是連打各字的簡易碼（最多 6 碼）。選取文字或組字區有字時，[`Engine::add_word`] 可手動加詞。
 //!
-//! 其他規則同 M1：沒在組字時標點輸出中文標點、`` ` `` 開啟符號選單；
+//! 其他規則同 M1：標點跟著全半形（半形放行、全形輸出中文標點）、`` ` `` 開啟符號選單；
 //! Shift+空白切換全半形；Ctrl、Alt 組合鍵一律放行；英文模式全部放行（全形時輸出全形）。
 //! 中英切換（單按 Shift）由文字服務偵測，呼叫 [`Engine::set_mode`]。
 
@@ -370,6 +370,11 @@ struct CommaHold {
     ms: u64,
     /// 「，」本來會直接送出，先留在組字區等第二下；沒等到就送出。
     deferred: bool,
+}
+
+/// 逗號鍵放入的字：全形「，」或半形「,」。
+fn is_comma(s: &str) -> bool {
+    s == "，" || s == ","
 }
 
 fn is_wildcard(c: char) -> bool {
@@ -1252,6 +1257,16 @@ impl Engine {
         }
     }
 
+    /// 中文模式放行的字元（半形標點、數字、大寫）由應用程式自己輸入：
+    /// 和送出標點一樣切斷前後文（聯想、自動造詞不跨過它），打繁出簡的上下文也記上它。
+    fn passed_char(&mut self, c: char) {
+        let ctx: Vec<char> = self.commit_ctx.chars().chain([c]).collect();
+        self.commit_ctx = ctx[ctx.len().saturating_sub(4)..].iter().collect();
+        self.last_commit.clear();
+        self.not_single();
+        self.break_chain();
+    }
+
     fn commit_segments(&mut self) {
         let text: String = self.segments.iter().map(|s| s.text.as_str()).collect();
         // 組字區開著：送出的和組字區顯示的一樣；關著：連同前文一起轉。
@@ -1505,20 +1520,27 @@ impl Engine {
     // ---- 按鍵 ----
 
     /// 不在組字時，一個可列印字元要輸出什麼；None 表示放行。
+    ///
+    /// 半形時符號鍵輸出半形（放行），全形時才輸出中文標點／全形字元，和傳統倉頡一樣。
+    /// 例外：中文模式半形的逗號由輸入法自己送出「,」，才能偵測連按兩下切換成語快打。
     fn idle_output(&self, c: char) -> Option<String> {
-        if self.mode.chinese {
-            if let Some(p) = punct::chinese_punct(c) {
-                return Some(p.to_string());
-            }
-            if !c.is_ascii_alphanumeric() {
-                // 其他標點在中文模式一律全形。
-                return Some(punct::to_full_width(c).to_string());
-            }
-        }
         if self.mode.full_width {
-            Some(punct::to_full_width(c).to_string())
+            Some(self.punct_output(c))
+        } else if self.mode.chinese && c == ',' {
+            Some(",".into())
         } else {
             None
+        }
+    }
+
+    /// 符號鍵在目前全半形下的輸出：全形時中文標點（沒有對應的轉全形），半形時原字元。
+    fn punct_output(&self, c: char) -> String {
+        if !self.mode.full_width {
+            c.to_string()
+        } else if let Some(p) = punct::chinese_punct(c).filter(|_| self.mode.chinese) {
+            p.to_string()
+        } else {
+            punct::to_full_width(c).to_string()
         }
     }
 
@@ -1609,7 +1631,7 @@ impl Engine {
             Key::Char('=') if has_cands => Action::MovePage(1),
             Key::Char(c) if has_cands && !c.is_ascii_alphanumeric() => {
                 // 頂字：放入反白的字，再放入標點。
-                let p = punct::chinese_punct(c).map_or_else(|| punct::to_full_width(c).to_string(), str::to_string);
+                let p = self.punct_output(c);
                 Action::Choose(self.highlight, manual, Some(p))
             }
             Key::Char(_) => Action::Ignore,
@@ -1908,7 +1930,7 @@ impl Engine {
         let comma = self.mode.chinese && !k.shift && !k.ctrl && !k.alt && k.key == Key::Char(',');
         if let Some(h) = self.comma_hold.take() {
             let in_time = self.now().saturating_sub(h.ms) <= COMMA_TOGGLE_MS;
-            if comma && in_time && self.code.is_empty() && self.segments.get(h.idx).is_some_and(|s| s.text == "，") {
+            if comma && in_time && self.code.is_empty() && self.segments.get(h.idx).is_some_and(|s| is_comma(&s.text)) {
                 self.toggle_by_comma(h);
                 self.finish();
                 return true;
@@ -1917,14 +1939,19 @@ impl Engine {
         }
         let action = self.decide(k);
         let produces_comma = match &action {
-            Action::Output(s) => s == "，",
-            Action::Choose(_, _, Some(p)) => p == "，",
+            Action::Output(s) => is_comma(s),
+            Action::Choose(_, _, Some(p)) => is_comma(p),
             _ => false,
         };
         self.comma_gesture = comma && produces_comma;
         if action == Action::PassThrough {
             if self.panel == Panel::Assoc {
                 self.close_panel();
+            }
+            if let Key::Char(c) = k.key {
+                if self.mode.chinese && !k.ctrl && !k.alt {
+                    self.passed_char(c);
+                }
             }
             return false;
         }
@@ -2125,6 +2152,7 @@ mod tests {
     #[test]
     fn double_comma_toggles_idiom_in_preedit() {
         let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
         type_str(&mut e, "mk");
@@ -2151,6 +2179,7 @@ mod tests {
     #[test]
     fn slow_commas_type_two_commas() {
         let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
         type_str(&mut e, "mk");
@@ -2166,6 +2195,7 @@ mod tests {
     #[test]
     fn double_comma_when_idle_outputs_nothing() {
         let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, _now) = fake_clock();
         e.set_clock(clock);
         assert!(e.process_key(&KeyInput::ch(',')));
@@ -2181,6 +2211,7 @@ mod tests {
     #[test]
     fn held_comma_goes_out_before_next_key() {
         let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
         e.process_key(&KeyInput::ch(','));
@@ -2206,6 +2237,7 @@ mod tests {
     #[test]
     fn double_comma_without_preedit() {
         let mut e = engine();
+        e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, _now) = fake_clock();
         e.set_clock(clock);
         type_str(&mut e, "mk");
@@ -2304,6 +2336,7 @@ mod tests {
     #[test]
     fn wildcard_not_at_start() {
         let mut e = engine();
+        e.set_mode(Mode { chinese: true, full_width: true });
         // 沒在組字時 * 與 ? 是標點。
         assert!(e.process_key(&KeyInput::ch('?')));
         assert_eq!(take(&mut e), "？");
@@ -2596,6 +2629,7 @@ mod tests {
     #[test]
     fn punctuation_commits_highlight_first() {
         let mut e = engine();
+        e.set_mode(Mode { chinese: true, full_width: true });
         type_str(&mut e, "hqi");
         assert!(e.process_key(&KeyInput::ch(',')));
         // 「，」等看看有沒有第二下逗號（成語快打開關），下一個鍵時送出。
@@ -2613,6 +2647,7 @@ mod tests {
     #[test]
     fn idle_chinese_punctuation_and_passthrough() {
         let mut e = engine();
+        e.set_mode(Mode { chinese: true, full_width: true });
         for (c, out) in [('.', "。"), ('[', "「"), ('^', "……"), ('@', "＠")] {
             assert!(e.process_key(&KeyInput::ch(c)));
             assert_eq!(take(&mut e), out);
@@ -2628,12 +2663,73 @@ mod tests {
         assert_eq!(take(&mut e), "，");
         assert!(!e.is_composing());
         // 半形模式：數字、大寫、空白放行。
+        e.set_mode(Mode { chinese: true, full_width: false });
         for k in [KeyInput::ch('1'), KeyInput::ch('A'), KeyInput::plain(Key::Space)] {
             assert!(!e.test_key(&k));
         }
         for k in [Key::Space, Key::Backspace, Key::Escape, Key::Enter, Key::Up, Key::Other, Key::Delete] {
             assert!(!e.test_key(&KeyInput::plain(k)), "{k:?}");
         }
+    }
+
+    #[test]
+    fn half_width_punctuation_in_chinese_mode() {
+        // 中文模式半形（預設）：符號鍵輸出半形，和傳統倉頡一樣。
+        let mut e = engine();
+        assert!(!e.mode().full_width);
+        for c in ['.', '[', '^', '@', '?', '*', ';', '!', '<', '\\'] {
+            assert!(!e.test_key(&KeyInput::ch(c)), "{c}");
+            assert!(!e.process_key(&KeyInput::ch(c)), "{c}");
+        }
+        assert_eq!(take(&mut e), "");
+        // 頂字：放入反白的字，再放入半形標點。
+        type_str(&mut e, "hqi");
+        assert!(e.process_key(&KeyInput::ch('.')));
+        assert_eq!(take(&mut e), "我.");
+        // 組字區裡也放入半形標點。
+        let mut e = m2();
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        e.process_key(&KeyInput::ch(';'));
+        type_str(&mut e, "su");
+        key(&mut e, Key::Space);
+        assert_eq!(e.preedit(), "自;已");
+        // 切到全形：中文標點。
+        e.set_mode(Mode { chinese: true, full_width: true });
+        e.process_key(&KeyInput::ch(';'));
+        assert_eq!(e.preedit(), "自;已；");
+    }
+
+    #[test]
+    fn half_width_comma_and_idiom_toggle() {
+        let (clock, now) = fake_clock();
+        let mut e = m2();
+        e.set_clock(clock);
+        // 半形逗號一樣先等第二下，時間到送出「,」。
+        assert!(e.process_key(&KeyInput::ch(',')));
+        assert!(e.comma_pending());
+        now.set(now.get() + COMMA_TOGGLE_MS + 1);
+        assert!(e.tick());
+        assert_eq!(take(&mut e), ",");
+        // 連按兩下逗號照樣切換成語快打。
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(e.preedit(), "天,");
+        now.set(now.get() + 200);
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(e.preedit(), "天");
+        assert_eq!(e.take_idiom_toggle(), Some(true));
+        // 頂字的逗號也算第一下。
+        let mut e = engine();
+        e.set_clock(fake_clock().0);
+        type_str(&mut e, "mk");
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "天");
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "");
+        assert!(e.options().idiom);
     }
 
     #[test]
@@ -2873,6 +2969,7 @@ mod tests {
     #[test]
     fn punctuation_breaks_words() {
         let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
         type_str(&mut e, "hbu");
         key(&mut e, Key::Space);
         e.process_key(&KeyInput::ch(','));
@@ -3308,6 +3405,23 @@ mod tests {
         assert!(e.take_journal().is_empty());
         e.process_key(&KeyInput::ch(','));
         assert_eq!(journal_kinds(&mut e), ["r 中天"]);
+    }
+
+    #[test]
+    fn passed_half_width_punctuation_ends_a_run() {
+        let (mut e, t) = learner();
+        e.set_options(Options { preedit: false, ..Options::default() });
+        for c in ["l", "mk"] {
+            type_str(&mut e, c);
+            key(&mut e, Key::Space);
+            close_assoc(&mut e);
+            tick(&t, 200);
+        }
+        assert_eq!(take(&mut e), "中天");
+        // 半形句號放行（應用程式自己輸入），一樣結束這一串，下一個字不接在「天」後面。
+        assert!(!e.process_key(&KeyInput::ch('.')));
+        assert_eq!(journal_kinds(&mut e), ["r 中天"]);
+        assert!(e.last_commit.is_empty());
     }
 
     #[test]
