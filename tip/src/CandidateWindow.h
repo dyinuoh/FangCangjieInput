@@ -86,6 +86,7 @@ private:
     D2D1_POINT_2F commentPos_{}, pagePos_{};
     D2D1_RECT_F footerLine_{};
     bool hasFooter_ = false;
+    bool footerLineVisible_ = true;  // 沒有候選（只有模式標題與提示）時不畫頁尾的分隔線
     std::wstring pageText_;
     D2D1_POINT_2F noticePos_{};
     // 符號表的分頁列：前一個分頁、目前分頁（或標題）、下一個分頁。

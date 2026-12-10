@@ -1013,7 +1013,7 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
     commit();
     expect += L"我，";
 
-    // ---- 成語快打：連按兩下逗號開關 ----
+    // ---- 成語快打模式：連按兩下逗號進出（功能要先在方倉助手打開） ----
     {
         auto pumpFor = [&](int ms) {
             for (int i = 0; i < ms / 10; ++i) {
@@ -1025,26 +1025,38 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         };
-        Check(GetTestOption(L"Idiom", 0) == 0, "成語快打預設關閉");
+        // 選項在取得焦點時重新讀取。
+        ComPtr<ITfThreadMgrEventSink> focusSink;
+        tip.As(&focusSink);
+        auto reloadOptions = [&]() {
+            if (focusSink) focusSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+        };
+        Check(GetTestOption(L"Idiom", 9) == 9, "成語快打預設關閉");
+        Check(press(VK_OEM_COMMA) == TRUE && store->text == expect + L"，" && !composing(),
+              "成語快打關閉時逗號直接送出「，」");
+        expect += L"，";
+        SetTestOption(L"Idiom", 1);
+        reloadOptions();
         Check(press(VK_OEM_COMMA) == TRUE, "組字區空的時候單打逗號被吃掉（等第二下）");
         Check(store->text == expect + L"，" && composing(), "「，」先留在組字區");
         Check(press(VK_OEM_COMMA) == TRUE, "第二下逗號被吃掉");
-        Check(store->text == expect && !composing(), "連按兩下逗號不輸出文字");
-        Check(GetTestOption(L"Idiom", 0) == 1, "連按兩下逗號開啟成語快打並存回選項");
+        Check(store->text == expect + L"【成】" && composing(), "連按兩下逗號進入成語快打，組字區顯示【成】");
+        Check(windowVisible(), "成語快打模式沒有候選時也顯示候選視窗（標題與提示）");
         press('M');
         press(VK_SPACE);  // 一
-        Check(store->text == expect + L"一" && composing(), "打「一」");
+        Check(store->text == expect + L"【成】一" && composing(), "打「一」當關鍵字");
         c = candidates();
-        Check(!c.empty() && c[0].size() >= 4 && c[0].find(L'一') != std::wstring::npos,
-              "選字後列出含「一」的成語");
+        Check(!c.empty() && c[0].size() >= 4 && c[0].find(L'一') != std::wstring::npos, "列出含「一」的成語");
         const std::wstring idiom = c.empty() ? L"" : c[0];
-        Check(shifted('1') == TRUE && store->text == expect + idiom && composing(), "Shift+1 選成語，取代「一」");
-        commit();
+        Check(press('1') == TRUE && store->text == expect + idiom && !composing(), "按 1 選成語：直接送出並離開模式");
         expect += idiom;
-        Check(store->text == expect, "送出成語");
-        press(VK_OEM_COMMA);
-        press(VK_OEM_COMMA);
-        Check(GetTestOption(L"Idiom", 1) == 0 && store->text == expect, "再連按兩下逗號關閉成語快打");
+        Check(press(VK_OEM_COMMA) == TRUE && press(VK_OEM_COMMA) == TRUE && store->text == expect + L"【成】",
+              "再連按兩下逗號進入");
+        Check(press(VK_OEM_COMMA) == TRUE && press(VK_OEM_COMMA) == TRUE && store->text == expect && !composing(),
+              "模式中連按兩下逗號離開");
+        Check(press(VK_OEM_COMMA) == TRUE && press(VK_OEM_COMMA) == TRUE && press(VK_ESCAPE) == TRUE &&
+                  store->text == expect && !composing(),
+              "Esc 也離開成語快打");
         // 只按一下：時間到了送出「，」。
         press(VK_OEM_COMMA);
         pumpFor(900);
@@ -1055,6 +1067,42 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
         press(VK_OEM_PERIOD);
         Check(store->text == expect + L"，。", "逗號之後接句號：「，。」");
         expect += L"，。";
+        SetTestOption(L"Idiom", 0);
+
+        // ---- 格式轉換模式：連按兩下句點進出 ----
+        SetTestOption(L"Convert", 1);
+        reloadOptions();
+        Check(press(VK_OEM_PERIOD) == TRUE && store->text == expect + L"。" && composing(), "「。」先留在組字區");
+        Check(press(VK_OEM_PERIOD) == TRUE && store->text == expect + L"【數】" && composing(),
+              "連按兩下句點進入格式轉換，組字區顯示【數】");
+        press('1'); press('2'); press('3'); press('4'); press('5');
+        Check(store->text == expect + L"【數】12345", "格式轉換模式打的是半形數字");
+        c = candidates();
+        Check(!c.empty() && c[0] == L"12,345" && c.back() == L"12345", "首選千分位、原樣排最後");
+        Check(press(VK_DOWN) == TRUE && press(VK_SPACE) == TRUE && !composing() && c.size() >= 2 &&
+                  store->text == expect + c[1],
+              "方向鍵選第二個、空白鍵送出並離開");
+        expect += c.size() >= 2 ? c[1] : L"";
+        press(VK_OEM_PERIOD);
+        press(VK_OEM_PERIOD);
+        press('3'); shifted('8'); press('4'); shifted(VK_OEM_PLUS); press('5');  // 3*4+5
+        Check(store->text == expect + L"【數】3*4+5", "算式：Shift 符號也是半形");
+        c = candidates();
+        Check(!c.empty() && c[0] == L"17", "計算結果 17 排第一");
+        Check(press(VK_RETURN) == TRUE && store->text == expect + L"17" && !composing(), "Enter 送出計算結果");
+        expect += L"17";
+        press(VK_OEM_PERIOD);
+        press(VK_OEM_PERIOD);
+        press('T');
+        c = candidates();
+        Check(!c.empty() && c[0].rfind(L"民國", 0) == 0, "t＝今天，民國年排前面");
+        Check(press(VK_ESCAPE) == TRUE && store->text == expect + L"【數】", "Esc 清掉打的字");
+        Check(press(VK_ESCAPE) == TRUE && store->text == expect && !composing(), "再按 Esc 離開格式轉換");
+        SetTestOption(L"Convert", 0);
+        reloadOptions();
+        Check(press(VK_OEM_PERIOD) == TRUE && store->text == expect + L"。" && !composing(),
+              "格式轉換關閉時句點直接送出「。」");
+        expect += L"。";
     }
 
     // 中文全形模式下單打標點輸出中文標點（組字區是空的：直接送出）。
@@ -1376,17 +1424,14 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
                       (info.dwStyle & TF_LBI_STYLE_BTN_BUTTON),
                   "中英按鈕同時是按鈕與選單（輸入指示器才會處理右鍵）");
             FakeMenu fm;
-            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 9 && fm.items[0].text == L"中文" &&
+            Check(found && SUCCEEDED(button->InitMenu(&fm)) && fm.items.size() == 8 && fm.items[0].text == L"中文" &&
                       (fm.items[0].flags & TF_LBMENUF_CHECKED) && fm.items[2].text == L"打字發音" &&
-                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[5].flags & TF_LBMENUF_SEPARATOR) &&
-                      fm.items[6].text == L"符號面板…" && fm.items[8].text == L"發音設定…",
-                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、成語快打、打繁出簡、分隔線、符號面板、方倉助手、發音設定");
-            Check(fm.items.size() == 9 && fm.items[3].text.rfind(L"成語快打", 0) == 0 &&
-                      !(fm.items[3].flags & TF_LBMENUF_CHECKED),
-                  "右鍵選單的成語快打（目前關閉，未勾選）");
-            Check(fm.items.size() == 9 && fm.items[4].text == L"打繁出簡" && !(fm.items[4].flags & TF_LBMENUF_CHECKED),
-                  "右鍵選單的打繁出簡（預設關閉，未勾選）");
-            Check(found && fm.items.size() == 9 && SUCCEEDED(button->OnMenuSelect(fm.items[7].id)), "OnMenuSelect：方倉助手");
+                      (fm.items[2].flags & TF_LBMENUF_CHECKED) && (fm.items[4].flags & TF_LBMENUF_SEPARATOR) &&
+                      fm.items[5].text == L"符號面板…" && fm.items[7].text == L"發音設定…",
+                  "InitMenu 列出中文（勾選）、全形、打字發音（勾選）、打繁出簡、分隔線、符號面板、方倉助手、發音設定");
+            Check(fm.items.size() == 8 && fm.items[3].text == L"打繁出簡" && !(fm.items[3].flags & TF_LBMENUF_CHECKED),
+                  "右鍵選單的打繁出簡（預設關閉，未勾選）；成語快打、格式轉換沒開不列出");
+            Check(found && fm.items.size() == 8 && SUCCEEDED(button->OnMenuSelect(fm.items[6].id)), "OnMenuSelect：方倉助手");
             m = sink.Take(1);
             Check(m.size() == 1 && m[0] == "1\topen\tsettings", "從系統選單選方倉助手也會請它開主視窗");
 
@@ -1411,8 +1456,8 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
             m = sink.Take(1);
             Check(store->text == expect && m.size() == 1 && m[0] == said(L"commit", L"我们"), "送出簡體「我们」");
             FakeMenu fm2;
-            Check(found && SUCCEEDED(button->InitMenu(&fm2)) && fm2.items.size() == 9 &&
-                      (fm2.items[4].flags & TF_LBMENUF_CHECKED),
+            Check(found && SUCCEEDED(button->InitMenu(&fm2)) && fm2.items.size() == 8 &&
+                      (fm2.items[3].flags & TF_LBMENUF_CHECKED),
                   "右鍵選單的打繁出簡打勾");
             tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
             Check(buttonText() == L"简", "換焦點後仍是打繁出簡（設定存在登錄）");
@@ -1424,6 +1469,28 @@ void TestTyping(DllGetClassObjectFn getClassObject) {
             expect += L"們";
             sink.Take(1);
             Check(store->text == expect, "關閉後送出繁體「們」");
+
+            // ---- 格式轉換：功能打開後右鍵選單可進出模式，中英按鈕顯示「數」 ----
+            SetTestOption(L"Convert", 1);
+            tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
+            FakeMenu fm3;
+            Check(found && SUCCEEDED(button->InitMenu(&fm3)) && fm3.items.size() == 9 &&
+                      fm3.items[3].text == L"進入格式轉換" && !(fm3.items[3].flags & TF_LBMENUF_CHECKED),
+                  "格式轉換打開後右鍵選單列出「進入格式轉換」");
+            Check(menuCommand(L"9") && store->text == expect + L"【數】" && composing(), "右鍵選單進入格式轉換");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"mode", L"格式轉換開始") && buttonText() == L"數",
+                  "進入時唸「格式轉換開始」、中英按鈕顯示「數」");
+            FakeMenu fm4;
+            Check(found && SUCCEEDED(button->InitMenu(&fm4)) && fm4.items.size() == 9 &&
+                      fm4.items[3].text == L"結束格式轉換" && (fm4.items[3].flags & TF_LBMENUF_CHECKED),
+                  "模式中選單項目變成「結束格式轉換」並打勾");
+            Check(menuCommand(L"9") && store->text == expect && !composing(), "右鍵選單結束格式轉換");
+            m = sink.Take(1);
+            Check(m.size() == 1 && m[0] == said(L"mode", L"格式轉換結束") && buttonText() == L"中",
+                  "結束時唸「格式轉換結束」、按鈕恢復「中」");
+            SetTestOption(L"Convert", 0);
+            tmSink->OnSetFocus(docMgr.Get(), docMgr.Get());
         }
         // ---- 符號面板：Ctrl+` 連上方倉助手，助手送回的符號由文字服務送出 ----
         {

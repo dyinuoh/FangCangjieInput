@@ -11,13 +11,13 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use crate::engine::{Engine, Key, KeyInput, Mode, Options, Tables, PAGE_SIZE};
+use crate::engine::{Engine, Key, KeyInput, Mode, Options, SpecialMode, Tables, PAGE_SIZE};
 use crate::learn::AddWord;
 use crate::wordcode::Rule;
 use crate::fcd::{Dict, TableId};
 
 /// 改變任何函式簽名或結構時遞增。
-pub const FC_ABI_VERSION: u32 = 9;
+pub const FC_ABI_VERSION: u32 = 10;
 
 pub const FC_KEY_CHAR: u32 = 1;
 pub const FC_KEY_SPACE: u32 = 2;
@@ -67,6 +67,17 @@ pub const FC_OPT_TW_PHRASES: u32 = 11;
 pub const FC_OPT_SHOW_TRAD: u32 = 12;
 /// 中文模式 Ctrl＋符號鍵送出中文標點：1 = 開（預設開）。
 pub const FC_OPT_CTRL_PUNCT: u32 = 13;
+/// 格式轉換：1 = 可以連按兩下句點進入（預設關）。
+pub const FC_OPT_CONVERT: u32 = 14;
+/// 格式轉換要列出的類別（KIND_* 的組合，預設 127 全部）。
+pub const FC_OPT_CONVERT_KINDS: u32 = 15;
+/// 格式轉換的日期，民國年排前面：1 = 是（預設）。
+pub const FC_OPT_CONVERT_ROC_FIRST: u32 = 16;
+
+/// 特殊模式（fc_engine_special_mode、fc_engine_toggle_special）。
+pub const FC_SPECIAL_NONE: u32 = 0;
+pub const FC_SPECIAL_CONVERT: u32 = 1;
+pub const FC_SPECIAL_IDIOM: u32 = 2;
 
 /// fc_engine_add_word 的結果。
 pub const FC_ADD_WORD_INVALID: i32 = 0;
@@ -308,6 +319,9 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
             FC_OPT_TW_PHRASES => o.tw_phrases = value != 0,
             FC_OPT_SHOW_TRAD => o.show_traditional = value != 0,
             FC_OPT_CTRL_PUNCT => o.ctrl_punct = value != 0,
+            FC_OPT_CONVERT => o.convert = value != 0,
+            FC_OPT_CONVERT_KINDS => o.convert_kinds = value & crate::convert::KIND_ALL,
+            FC_OPT_CONVERT_ROC_FIRST => o.convert_roc_first = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
@@ -346,6 +360,9 @@ pub unsafe extern "C" fn fc_engine_get_option(engine: *const FcEngine, option: u
             FC_OPT_TW_PHRASES => o.tw_phrases as u32,
             FC_OPT_SHOW_TRAD => o.show_traditional as u32,
             FC_OPT_CTRL_PUNCT => o.ctrl_punct as u32,
+            FC_OPT_CONVERT => o.convert as u32,
+            FC_OPT_CONVERT_KINDS => o.convert_kinds,
+            FC_OPT_CONVERT_ROC_FIRST => o.convert_roc_first as u32,
             _ => 0,
         }
     })
@@ -516,7 +533,7 @@ pub unsafe extern "C" fn fc_engine_is_association(engine: *const FcEngine) -> i3
     guard(0, || engine.as_ref().map_or(0, |e| e.0.is_association() as i32))
 }
 
-/// 有「，」在等第二下逗號（連按兩下切換成語快打）時回傳 1：呼叫端約 0.5 秒後呼叫 [`fc_engine_tick`]。
+/// 有「，」（「。」）在等第二下（連按兩下進入成語快打或格式轉換）時回傳 1：呼叫端約 0.5 秒後呼叫 [`fc_engine_tick`]。
 ///
 /// # Safety
 /// `engine` 須為有效指標或 NULL。
@@ -534,13 +551,85 @@ pub unsafe extern "C" fn fc_engine_tick(engine: *mut FcEngine) -> i32 {
     guard(0, || engine.as_mut().map_or(0, |e| e.0.tick() as i32))
 }
 
-/// 連按兩下逗號切換了成語快打時，取走新的狀態：1 = 開、0 = 關；沒有切換時回傳 -1。
+fn special_code(m: SpecialMode) -> u32 {
+    match m {
+        SpecialMode::None => FC_SPECIAL_NONE,
+        SpecialMode::Convert => FC_SPECIAL_CONVERT,
+        SpecialMode::Idiom => FC_SPECIAL_IDIOM,
+    }
+}
+
+/// 目前的特殊模式（FC_SPECIAL_*）。
 ///
 /// # Safety
 /// `engine` 須為有效指標或 NULL。
 #[no_mangle]
-pub unsafe extern "C" fn fc_engine_take_idiom_toggle(engine: *mut FcEngine) -> i32 {
-    guard(-1, || engine.as_mut().and_then(|e| e.0.take_idiom_toggle()).map_or(-1, i32::from))
+pub unsafe extern "C" fn fc_engine_special_mode(engine: *const FcEngine) -> u32 {
+    guard(FC_SPECIAL_NONE, || engine.as_ref().map_or(FC_SPECIAL_NONE, |e| special_code(e.0.special_mode())))
+}
+
+/// 進入或離開模式（右鍵選單用）：已在這個模式就離開，否則進入。狀態有變時回傳 1。
+/// 進入時組字區的字放進待送出文字。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_toggle_special(engine: *mut FcEngine, mode: u32) -> i32 {
+    guard(0, || {
+        let Some(e) = engine.as_mut() else { return 0 };
+        let m = match mode {
+            FC_SPECIAL_CONVERT => SpecialMode::Convert,
+            FC_SPECIAL_IDIOM => SpecialMode::Idiom,
+            _ => SpecialMode::None,
+        };
+        e.0.toggle_special(m) as i32
+    })
+}
+
+/// 取走進出模式的事件：0 = 沒有；否則 FC_SPECIAL_* 乘 2，進入時再加 1
+/// （3 = 進入格式轉換、2 = 離開格式轉換、5 = 進入成語快打、4 = 離開成語快打）。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_take_mode_event(engine: *mut FcEngine) -> u32 {
+    guard(0, || {
+        engine
+            .as_mut()
+            .and_then(|e| e.0.take_mode_event())
+            .map_or(0, |ev| special_code(ev.mode) * 2 + u32::from(ev.entered))
+    })
+}
+
+/// 模式的標題（候選窗最上面一行）；不在模式中為空字串。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL；`buf` 須可寫 `cap` 個 u16，或為 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_mode_header(engine: *const FcEngine, buf: *mut u16, cap: usize) -> usize {
+    guard(0, || engine.as_ref().map_or(0, |e| write_utf16(&e.0.mode_header().unwrap_or_default(), buf, cap)))
+}
+
+/// 模式中沒有候選時的提示（例如「打一兩個字找成語」）；沒有時為空字串。
+///
+/// # Safety
+/// 同 fc_engine_mode_header。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_mode_hint(engine: *const FcEngine, buf: *mut u16, cap: usize) -> usize {
+    guard(0, || engine.as_ref().map_or(0, |e| write_utf16(&e.0.mode_hint(), buf, cap)))
+}
+
+/// 本地時間與 UTC 的差（分鐘，台灣是 480），格式轉換的「今天」「現在」用。
+///
+/// # Safety
+/// `engine` 須為有效指標或 NULL。
+#[no_mangle]
+pub unsafe extern "C" fn fc_engine_set_utc_offset(engine: *mut FcEngine, minutes: i32) {
+    guard((), || {
+        if let Some(e) = engine.as_mut() {
+            e.0.set_utc_offset(minutes);
+        }
+    })
 }
 
 /// 組字區文字（已選的字與游標處的字根）。
@@ -902,7 +991,33 @@ mod tests {
             assert_eq!(fc_engine_set_option(e, FC_OPT_IDIOM, 0), 1);
             assert_eq!(fc_engine_comma_pending(e), 0);
             assert_eq!(fc_engine_tick(e), 0);
-            assert_eq!(fc_engine_take_idiom_toggle(e), -1);
+            assert_eq!(fc_engine_take_mode_event(e), 0);
+            // 格式轉換模式：進入、打字、選第一個寫法送出並離開。
+            assert_eq!(fc_engine_toggle_special(e, FC_SPECIAL_CONVERT), 0, "功能沒開不能進入");
+            assert_eq!(fc_engine_set_option(e, FC_OPT_CONVERT, 1), 1);
+            assert_eq!(fc_engine_get_option(e, FC_OPT_CONVERT_KINDS), 127);
+            assert_eq!(fc_engine_set_option(e, FC_OPT_CONVERT_KINDS, 0xFFFF), 1);
+            assert_eq!(fc_engine_get_option(e, FC_OPT_CONVERT_KINDS), 127);
+            assert_eq!(fc_engine_get_option(e, FC_OPT_CONVERT_ROC_FIRST), 1);
+            fc_engine_set_utc_offset(e, 480);
+            assert_eq!(fc_engine_toggle_special(e, FC_SPECIAL_CONVERT), 1);
+            assert_eq!(fc_engine_special_mode(e), FC_SPECIAL_CONVERT);
+            assert_eq!(fc_engine_take_mode_event(e), 3);
+            assert_eq!(read(|b, c| fc_engine_mode_header(e, b, c)), "格式轉換　Esc 離開");
+            assert!(read(|b, c| fc_engine_mode_hint(e, b, c)).contains("t＝今天"));
+            assert_eq!(fc_engine_is_composing(e), 1);
+            for ch in "1234".chars() {
+                assert_eq!(fc_engine_process_key(e, &key(FC_KEY_CHAR, ch, 0)), 1);
+            }
+            assert_eq!(read(|b, c| fc_engine_preedit(e, b, c)), "【數】1234");
+            assert_eq!(read(|b, c| fc_engine_candidate(e, 0, b, c)), "1,234");
+            assert_eq!(read(|b, c| fc_engine_candidate_comment(e, 0, b, c)), "數字");
+            assert_eq!(fc_engine_process_key(e, &key(FC_KEY_SPACE, ' ', 0)), 1);
+            assert_eq!(read(|b, c| fc_engine_commit(e, b, c)), "1,234");
+            fc_engine_clear_commit(e);
+            assert_eq!(fc_engine_special_mode(e), FC_SPECIAL_NONE);
+            assert_eq!(fc_engine_take_mode_event(e), 2);
+            assert_eq!(fc_engine_toggle_special(e, FC_SPECIAL_IDIOM), 0, "成語快打已關");
             // 換上快照（空的也可以）。
             let snap = write(&[(TableId::LastChoice3, vec![se("su", "已", 0)])], &[]).unwrap();
             let sd = fc_dict_open(snap.as_ptr(), snap.len());
@@ -940,7 +1055,12 @@ mod tests {
             fc_engine_flush(std::ptr::null_mut());
             assert_eq!(fc_engine_comma_pending(std::ptr::null()), 0);
             assert_eq!(fc_engine_tick(std::ptr::null_mut()), 0);
-            assert_eq!(fc_engine_take_idiom_toggle(std::ptr::null_mut()), -1);
+            assert_eq!(fc_engine_take_mode_event(std::ptr::null_mut()), 0);
+            assert_eq!(fc_engine_special_mode(std::ptr::null()), 0);
+            assert_eq!(fc_engine_toggle_special(std::ptr::null_mut(), 1), 0);
+            assert_eq!(fc_engine_mode_header(std::ptr::null(), std::ptr::null_mut(), 0), 0);
+            assert_eq!(fc_engine_mode_hint(std::ptr::null(), std::ptr::null_mut(), 0), 0);
+            fc_engine_set_utc_offset(std::ptr::null_mut(), 480);
             assert_eq!(fc_engine_preedit_caret(std::ptr::null()), 0);
             assert_eq!(fc_engine_preedit_attrs(std::ptr::null(), std::ptr::null_mut(), 0), 0);
             assert_eq!(fc_engine_is_association(std::ptr::null()), 0);

@@ -94,6 +94,9 @@ void ApplyUserOptions(FcEngine* e) {
         {L"SimplifiedTwPhrases", FC_OPT_TW_PHRASES},
         {L"SimplifiedShowTrad", FC_OPT_SHOW_TRAD},
         {L"CtrlPunct", FC_OPT_CTRL_PUNCT},
+        {L"Convert", FC_OPT_CONVERT},
+        {L"ConvertKinds", FC_OPT_CONVERT_KINDS},
+        {L"ConvertRocFirst", FC_OPT_CONVERT_ROC_FIRST},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);
@@ -104,6 +107,16 @@ void ApplyUserOptions(FcEngine* e) {
 }
 
 }  // namespace
+
+int32_t LocalUtcOffsetMinutes() noexcept {
+    TIME_ZONE_INFORMATION tz{};
+    const DWORD r = GetTimeZoneInformation(&tz);
+    LONG bias = tz.Bias;
+    if (r == TIME_ZONE_ID_DAYLIGHT) bias += tz.DaylightBias;
+    else if (r == TIME_ZONE_ID_STANDARD) bias += tz.StandardBias;
+    else if (r == TIME_ZONE_ID_INVALID) return 480;
+    return static_cast<int32_t>(-bias);
+}
 
 DWORD ReadUserOption(const wchar_t* name, DWORD def) noexcept {
     try {
@@ -295,6 +308,8 @@ bool CoreEngine::TestKey(const FcKey& key) const noexcept {
 }
 
 bool CoreEngine::ProcessKey(const FcKey& key) noexcept {
+    // 格式轉換的「今天」「現在」用本地時間：每次按鍵前更新時區差（夏令時間也跟著變）。
+    fc_engine_set_utc_offset(engine_, LocalUtcOffsetMinutes());
     return fc_engine_process_key(engine_, &key) != 0;
 }
 
@@ -310,21 +325,18 @@ bool CoreEngine::CommaPending() const noexcept { return fc_engine_comma_pending(
 
 bool CoreEngine::Tick() noexcept { return fc_engine_tick(engine_) != 0; }
 
-int CoreEngine::TakeIdiomToggle() noexcept { return fc_engine_take_idiom_toggle(engine_); }
+uint32_t CoreEngine::TakeModeEvent() noexcept { return fc_engine_take_mode_event(engine_); }
+
+bool CoreEngine::ConvertEnabled() const noexcept { return fc_engine_get_option(engine_, FC_OPT_CONVERT) != 0; }
+
+uint32_t CoreEngine::SpecialMode() const noexcept { return fc_engine_special_mode(engine_); }
+
+bool CoreEngine::ToggleSpecial(uint32_t mode) noexcept {
+    fc_engine_set_utc_offset(engine_, LocalUtcOffsetMinutes());
+    return fc_engine_toggle_special(engine_, mode) != 0;
+}
 
 bool CoreEngine::IdiomEnabled() const noexcept { return fc_engine_get_option(engine_, FC_OPT_IDIOM) != 0; }
-
-void CoreEngine::SetIdiom(bool on) noexcept {
-    fc_engine_set_option(engine_, FC_OPT_IDIOM, on ? 1 : 0);
-    SaveIdiomOption(on);
-}
-
-void CoreEngine::SaveIdiomOption(bool on) noexcept {
-    // 存回使用者選項，換程式、重開機都維持；方倉助手的設定頁讀同一個值。
-    const DWORD v = on ? 1 : 0;
-    const LSTATUS st = RegSetKeyValueW(HKEY_CURRENT_USER, OptionsKey().c_str(), L"Idiom", REG_DWORD, &v, sizeof(v));
-    if (st != ERROR_SUCCESS) LogF(L"儲存成語快打設定失敗：%ld", static_cast<long>(st));
-}
 
 bool CoreEngine::SimplifiedEnabled() const noexcept {
     return fc_engine_get_option(engine_, FC_OPT_SIMPLIFIED) != 0;
@@ -377,7 +389,13 @@ CandidateSnapshot CoreEngine::Candidates() const {
     CandidateSnapshot snap;
     FcPageInfo info{};
     fc_engine_page_info(engine_, &info);
-    if (info.total == 0) return snap;
+    if (info.total == 0) {
+        snap.title = ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_mode_header(engine_, b, c); });
+        if (!snap.title.empty())
+            snap.highlightComment =
+                ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_mode_hint(engine_, b, c); });
+        return snap;
+    }
     snap.items.reserve(info.total);
     for (uint32_t i = 0; i < info.total; ++i) {
         snap.items.push_back(
@@ -389,6 +407,7 @@ CandidateSnapshot CoreEngine::Candidates() const {
     snap.pageSize = info.page_size ? info.page_size : 9;
     snap.highlightComment = ReadUtf16(
         [&](uint16_t* b, size_t c) { return fc_engine_candidate_comment(engine_, info.highlight, b, c); });
+    snap.title = ReadUtf16([&](uint16_t* b, size_t c) { return fc_engine_mode_header(engine_, b, c); });
     const int32_t tab = fc_engine_symbol_tab(engine_);
     if (tab >= 0) {
         const std::wstring header =

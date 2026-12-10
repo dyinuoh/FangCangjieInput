@@ -105,6 +105,8 @@ STDMETHODIMP LangBarButton::GetTooltipString(BSTR* pbstrToolTip) {
                                                             : L"英文、半形（Shift 切換中英，Shift+空白切換全半形）");
     std::wstring tip = text;
     if ((mode & FC_MODE_CHINESE) && (mode & kLangBarSimplified)) tip = L"打繁出簡（送出簡體字）、" + tip;
+    if (mode & kLangBarConvert) tip = L"格式轉換模式（Esc 離開）";
+    if (mode & kLangBarIdiom) tip = L"成語快打模式（Esc 離開）";
     *pbstrToolTip = SysAllocString(tip.c_str());
     return *pbstrToolTip ? S_OK : E_OUTOFMEMORY;
 }
@@ -147,9 +149,12 @@ STDMETHODIMP LangBarButton::OnMenuSelect(UINT wID) {
 STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
     if (!phIcon) return E_INVALIDARG;
     const bool light = TaskbarIsLight();
-    const int id = !Chinese()   ? (light ? IDI_MODE_EN_LIGHT : IDI_MODE_EN_DARK)
-                   : Simplified() ? (light ? IDI_MODE_ZHS_LIGHT : IDI_MODE_ZHS_DARK)
-                                  : (light ? IDI_MODE_ZH_LIGHT : IDI_MODE_ZH_DARK);
+    const uint32_t mode = getMode_ ? getMode_() : 0;
+    const int id = (mode & kLangBarConvert) ? (light ? IDI_MODE_NUM_LIGHT : IDI_MODE_NUM_DARK)
+                   : (mode & kLangBarIdiom) ? (light ? IDI_MODE_IDIOM_LIGHT : IDI_MODE_IDIOM_DARK)
+                   : !Chinese()             ? (light ? IDI_MODE_EN_LIGHT : IDI_MODE_EN_DARK)
+                   : Simplified()           ? (light ? IDI_MODE_ZHS_LIGHT : IDI_MODE_ZHS_DARK)
+                                            : (light ? IDI_MODE_ZH_LIGHT : IDI_MODE_ZH_DARK);
     const int size = GetSystemMetrics(SM_CXSMICON);
     // 呼叫端負責 DestroyIcon，所以不用 LR_SHARED。
     *phIcon = static_cast<HICON>(LoadImageW(g_hInst, MAKEINTRESOURCEW(id), IMAGE_ICON, size, size, 0));
@@ -158,7 +163,11 @@ STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
 
 STDMETHODIMP LangBarButton::GetText(BSTR* pbstrText) {
     if (!pbstrText) return E_INVALIDARG;
-    *pbstrText = SysAllocString(Chinese() ? (Simplified() ? L"简" : L"中") : L"英");
+    const uint32_t mode = getMode_ ? getMode_() : 0;
+    *pbstrText = SysAllocString((mode & kLangBarConvert) ? L"數"
+                                : (mode & kLangBarIdiom) ? L"成"
+                                : Chinese()              ? (Simplified() ? L"简" : L"中")
+                                                         : L"英");
     return *pbstrText ? S_OK : E_OUTOFMEMORY;
 }
 

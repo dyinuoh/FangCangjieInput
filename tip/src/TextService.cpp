@@ -201,7 +201,10 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     langBar_ = new (std::nothrow) LangBarButton(
         [this]() -> uint32_t {
             if (!engine_) return 0;
-            return engine_->Mode() | (engine_->SimplifiedEnabled() ? kLangBarSimplified : 0);
+            const uint32_t special = engine_->SpecialMode();
+            return engine_->Mode() | (engine_->SimplifiedEnabled() ? kLangBarSimplified : 0) |
+                   (special == FC_SPECIAL_CONVERT ? kLangBarConvert : 0) |
+                   (special == FC_SPECIAL_IDIOM ? kLangBarIdiom : 0);
         },
         [this]() { ToggleChinese(compositionContext_.Get()); },
         [this]() { return ModeMenuItems(); }, [this](POINT pt) { ShowModeMenu(pt); },
@@ -412,7 +415,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
 
     HRESULT hr = UpdateDocument(pic);
     if (FAILED(hr)) LogF(L"更新組字區失敗 0x%08lX", static_cast<unsigned long>(hr));
-    HandleIdiomToggle();
+    HandleModeEvent();
     if (engine_->CommaPending()) {
         StartCommaTimer();
     } else if (hadComma) {
@@ -482,6 +485,8 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ecWrite, ITfCompo
     }
     if (engine_) engine_->Reset();
     if (candidateUi_) candidateUi_->End();
+    // 可能離開了格式轉換或成語快打模式：圖示換回來。
+    if (langBar_) langBar_->Refresh();
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -528,6 +533,7 @@ STDMETHODIMP TextService::OnChange(REFGUID rguid) {
                     speech_.Say(SpeechKind::Mode, (mode & FC_MODE_CHINESE) ? L"中文" : L"英文", false);
                 if (compositionContext_) UpdateDocument(compositionContext_.Get());
                 if (langBar_) langBar_->Refresh();
+                HandleModeEvent();
             }
         }
     }
@@ -568,6 +574,8 @@ void TextService::ToggleChinese(ITfContext* ctx) {
     ITfContext* target = ctx ? ctx : compositionContext_.Get();
     if (target) UpdateDocument(target);
     SyncModeToSystem();
+    // 切到英文時離開格式轉換或成語快打模式。
+    HandleModeEvent();
     speech_.Say(SpeechKind::Mode, (engine_->Mode() & FC_MODE_CHINESE) ? L"中文" : L"英文", false);
 }
 
@@ -619,7 +627,8 @@ enum ModeMenu : UINT {
     kMenuSpeechSettings,
     kMenuSymbolPanel,
     kMenuIdiom,
-    kMenuSimplified
+    kMenuSimplified,
+    kMenuConvert
 };
 
 const wchar_t* HotkeyLabel(DWORD hotkey) {
@@ -643,7 +652,16 @@ std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     items.push_back({kMenuFullWidth, L"全形\tShift+空白", (mode & FC_MODE_FULLWIDTH) != 0, !engine_});
     items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
                      speech_.options().enabled, false});
-    items.push_back({kMenuIdiom, L"成語快打\t連按兩下 ,", engine_ && engine_->IdiomEnabled(), !engine_});
+    // 成語快打、格式轉換：功能開著時才列出（方倉助手的設定頁開關功能）。
+    const uint32_t special = engine_ ? engine_->SpecialMode() : FC_SPECIAL_NONE;
+    if (engine_ && engine_->IdiomEnabled())
+        items.push_back({kMenuIdiom,
+                         special == FC_SPECIAL_IDIOM ? L"結束成語快打\t連按兩下 ," : L"進入成語快打\t連按兩下 ,",
+                         special == FC_SPECIAL_IDIOM, !(mode & FC_MODE_CHINESE)});
+    if (engine_ && engine_->ConvertEnabled())
+        items.push_back({kMenuConvert,
+                         special == FC_SPECIAL_CONVERT ? L"結束格式轉換\t連按兩下 ." : L"進入格式轉換\t連按兩下 .",
+                         special == FC_SPECIAL_CONVERT, !(mode & FC_MODE_CHINESE)});
     items.push_back({kMenuSimplified, L"打繁出簡", engine_ && engine_->SimplifiedEnabled(), !engine_});
     items.push_back({});
     items.push_back({kMenuSymbolPanel, L"符號面板…", false, !engine_});
@@ -714,13 +732,8 @@ void TextService::RunModeMenuCommand(UINT cmd) {
     case kMenuHelper: Speech::OpenHelper(false); break;
     case kMenuSpeechSettings: Speech::OpenHelper(true); break;
     case kMenuSymbolPanel: OpenSymbolPanel(); break;
-    case kMenuIdiom:
-        if (engine_) {
-            const bool on = !engine_->IdiomEnabled();
-            engine_->SetIdiom(on);
-            speech_.Say(SpeechKind::Mode, on ? L"成語快打開" : L"成語快打關", false);
-        }
-        break;
+    case kMenuIdiom: ToggleSpecialMode(FC_SPECIAL_IDIOM); break;
+    case kMenuConvert: ToggleSpecialMode(FC_SPECIAL_CONVERT); break;
     case kMenuSimplified: ToggleSimplified(); break;
     default: break;
     }
@@ -743,17 +756,33 @@ void TextService::ToggleSimplified() {
     speech_.Say(SpeechKind::Mode, on ? L"打繁出簡開" : L"打繁出簡關", false);
 }
 
-// ---- 成語快打 ----
+// ---- 格式轉換與成語快打模式 ----
 
-void TextService::HandleIdiomToggle() {
+void TextService::ToggleSpecialMode(uint32_t mode) {
     if (!engine_) return;
-    const int t = engine_->TakeIdiomToggle();
-    if (t < 0) return;
-    const bool on = t == 1;
-    CoreEngine::SaveIdiomOption(on);
+    if (!engine_->ToggleSpecial(mode)) return;
+    // 進入時組字區的字已送出；模式的標籤與候選視窗要顯示出來。
+    ComPtr<ITfContext> ctx = compositionContext_ ? compositionContext_ : FocusedContext();
+    if (ctx) {
+        HRESULT hr = UpdateDocument(ctx.Get());
+        if (FAILED(hr)) LogF(L"切換模式後更新組字區失敗 0x%08lX", static_cast<unsigned long>(hr));
+    }
+    HandleModeEvent();
+}
+
+void TextService::HandleModeEvent() {
+    if (!engine_) return;
+    const uint32_t ev = engine_->TakeModeEvent();
+    if (ev == 0) return;
+    const bool entered = (ev & 1) != 0;
+    const bool convert = (ev >> 1) == FC_SPECIAL_CONVERT;
+    const wchar_t* name = convert ? L"格式轉換" : L"成語快打";
+    if (langBar_) langBar_->Refresh();
+    // 提示約 2.5 秒（或按下一個鍵）後，恢復顯示模式的候選視窗。
     if (candidateUi_ && haveCaret_)
-        candidateUi_->window().ShowNotice(on ? L"成語快打：開" : L"成語快打：關", lastCaret_, lastCaretWnd_);
-    speech_.Say(SpeechKind::Mode, on ? L"成語快打開" : L"成語快打關", privateField_);
+        candidateUi_->window().ShowNotice(std::wstring(name) + (entered ? L"：開始" : L"：結束"), lastCaret_,
+                                          lastCaretWnd_);
+    speech_.Say(SpeechKind::Mode, std::wstring(name) + (entered ? L"開始" : L"結束"), privateField_);
 }
 
 void TextService::StartCommaTimer() {
@@ -1012,7 +1041,7 @@ void TextService::CommitPending(bool allowAsync) {
 void TextService::UpdateCandidateUI(TfEditCookie ec, ITfContext* ctx, const CandidateSnapshot& snap,
                                     size_t caret) {
     if (!candidateUi_) return;
-    if (snap.empty()) {
+    if (!snap.shouldShow()) {
         candidateUi_->End();
         return;
     }
