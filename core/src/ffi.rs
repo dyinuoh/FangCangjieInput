@@ -65,6 +65,8 @@ pub const FC_OPT_SIMPLIFIED: u32 = 10;
 pub const FC_OPT_TW_PHRASES: u32 = 11;
 /// 打繁出簡時候選提示標出繁體原字：1 = 開（預設開）。
 pub const FC_OPT_SHOW_TRAD: u32 = 12;
+/// 中文模式 Ctrl＋符號鍵送出中文標點：1 = 開（預設開）。
+pub const FC_OPT_CTRL_PUNCT: u32 = 13;
 
 /// fc_engine_add_word 的結果。
 pub const FC_ADD_WORD_INVALID: i32 = 0;
@@ -305,6 +307,7 @@ pub unsafe extern "C" fn fc_engine_set_option(engine: *mut FcEngine, option: u32
             FC_OPT_SIMPLIFIED => o.simplified = value != 0,
             FC_OPT_TW_PHRASES => o.tw_phrases = value != 0,
             FC_OPT_SHOW_TRAD => o.show_traditional = value != 0,
+            FC_OPT_CTRL_PUNCT => o.ctrl_punct = value != 0,
             _ => return 0,
         }
         e.0.set_options(o);
@@ -342,6 +345,7 @@ pub unsafe extern "C" fn fc_engine_get_option(engine: *const FcEngine, option: u
             FC_OPT_SIMPLIFIED => o.simplified as u32,
             FC_OPT_TW_PHRASES => o.tw_phrases as u32,
             FC_OPT_SHOW_TRAD => o.show_traditional as u32,
+            FC_OPT_CTRL_PUNCT => o.ctrl_punct as u32,
             _ => 0,
         }
     })

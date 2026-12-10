@@ -178,6 +178,8 @@ pub struct Options {
     pub tw_phrases: bool,
     /// 打繁出簡時，候選的提示文字標出繁體原字。
     pub show_traditional: bool,
+    /// 中文模式 Ctrl＋符號鍵送出中文標點（例如 Ctrl+, →「，」），半形模式也能直接打中文標點。
+    pub ctrl_punct: bool,
 }
 
 impl Default for Options {
@@ -195,6 +197,7 @@ impl Default for Options {
             simplified: false,
             tw_phrases: true,
             show_traditional: true,
+            ctrl_punct: true,
         }
     }
 }
@@ -1545,6 +1548,9 @@ impl Engine {
     }
 
     fn decide(&self, k: &KeyInput) -> Action {
+        if let Some(p) = self.ctrl_punct(k) {
+            return self.decide_ctrl_punct(p);
+        }
         if k.ctrl || k.alt {
             return Action::PassThrough;
         }
@@ -1573,6 +1579,32 @@ impl Engine {
             _ if !self.code.is_empty() => self.decide_code(k),
             _ if !self.segments.is_empty() => self.decide_preedit(k),
             _ => self.decide_idle(k),
+        }
+    }
+
+    /// 中文模式 Ctrl＋符號鍵（不含 Alt）要送出的中文標點；不適用時 None。
+    fn ctrl_punct(&self, k: &KeyInput) -> Option<String> {
+        match k.key {
+            Key::Char(c) if k.ctrl && !k.alt && self.mode.chinese && self.opts.ctrl_punct => {
+                punct::ctrl_punct(c).map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ctrl＋符號鍵：和全形模式打標點一樣，打碼中頂字，否則放入或送出中文標點。
+    /// 符號選單、改字清單開著時放行（不改變清單）。
+    fn decide_ctrl_punct(&self, p: String) -> Action {
+        match self.panel {
+            Panel::Symbols | Panel::Segment(_) => Action::PassThrough,
+            _ if !self.code.is_empty() => {
+                if self.panel == Panel::Code && !self.candidates.is_empty() {
+                    Action::Choose(self.highlight, self.highlight != 0, Some(p))
+                } else {
+                    Action::Ignore
+                }
+            }
+            _ => Action::Output(p),
         }
     }
 
@@ -2730,6 +2762,48 @@ mod tests {
         e.process_key(&KeyInput::ch(','));
         assert_eq!(take(&mut e), "");
         assert!(e.options().idiom);
+    }
+
+    #[test]
+    fn ctrl_punctuation_in_chinese_mode() {
+        let ctrl = |c| KeyInput { key: Key::Char(c), shift: false, ctrl: true, alt: false };
+        let ctrl_shift = |c| KeyInput { key: Key::Char(c), shift: true, ctrl: true, alt: false };
+        let mut e = engine();
+        let (clock, _now) = fake_clock();
+        e.set_clock(clock);
+        // 半形模式下 Ctrl＋符號鍵直接送出中文標點（逗號不等第二下）。
+        for (k, out) in [(ctrl(','), "，"), (ctrl('.'), "。"), (ctrl('\''), "、"), (ctrl('['), "「"), (ctrl_shift('?'), "？"), (ctrl_shift(':'), "：")] {
+            assert!(e.test_key(&k), "{k:?}");
+            assert!(e.process_key(&k), "{k:?}");
+            assert_eq!(take(&mut e), out);
+        }
+        assert!(!e.comma_pending());
+        // 沒有中文標點對應的鍵、Ctrl+Alt、Ctrl＋字母照樣放行。
+        let ctrl_alt = KeyInput { key: Key::Char(','), shift: false, ctrl: true, alt: true };
+        for k in [ctrl('-'), ctrl('='), ctrl('/'), ctrl('`'), ctrl('c'), ctrl('1'), ctrl_alt] {
+            assert!(!e.test_key(&k), "{k:?}");
+        }
+        // 打碼中：頂字。
+        type_str(&mut e, "hqi");
+        assert!(e.process_key(&ctrl('.')));
+        assert_eq!(take(&mut e), "我。");
+        // Ctrl+, 連按兩下不切換成語快打。
+        e.process_key(&ctrl(','));
+        e.process_key(&ctrl(','));
+        assert_eq!(take(&mut e), "，，");
+        assert!(!e.options().idiom);
+        // 組字區有字：放進組字區。
+        let mut e = m2();
+        type_str(&mut e, "hbu");
+        key(&mut e, Key::Space);
+        e.process_key(&ctrl(';'));
+        assert_eq!(e.preedit(), "自；");
+        // 英文模式、選項關閉時放行。
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert!(!e.test_key(&ctrl(',')));
+        e.set_mode(Mode { chinese: true, full_width: false });
+        e.set_options(Options { ctrl_punct: false, ..e.options() });
+        assert!(!e.test_key(&ctrl(',')));
     }
 
     #[test]

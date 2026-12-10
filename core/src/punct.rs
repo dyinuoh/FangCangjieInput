@@ -26,6 +26,15 @@ pub fn chinese_punct(c: char) -> Option<&'static str> {
     })
 }
 
+/// 中文模式 Ctrl＋符號鍵送出的中文標點（傳統倉頡的做法，半形模式也能直接打中文標點）。
+/// 只收有中文標點對應的鍵，Ctrl+- Ctrl+= Ctrl+/ 等常用快捷鍵照樣放行。
+pub fn ctrl_punct(c: char) -> Option<&'static str> {
+    match c {
+        '\'' => Some("、"),
+        _ => chinese_punct(c),
+    }
+}
+
 /// ASCII 可列印字元轉全形；空白轉全形空白（U+3000）。其他字元不變。
 pub fn to_full_width(c: char) -> char {
     match c {
@@ -60,6 +69,10 @@ mod tests {
         assert_eq!(to_full_width('~'), '～');
         assert_eq!(to_full_width(' '), '　');
         assert_eq!(to_full_width('我'), '我');
+        assert_eq!(ctrl_punct(','), Some("，"));
+        assert_eq!(ctrl_punct('\''), Some("、"));
+        assert_eq!(ctrl_punct('-'), None);
+        assert_eq!(ctrl_punct('/'), None);
     }
 
     #[test]
