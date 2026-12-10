@@ -93,6 +93,7 @@ void ApplyUserOptions(FcEngine* e) {
         {L"Simplified", FC_OPT_SIMPLIFIED},
         {L"SimplifiedTwPhrases", FC_OPT_TW_PHRASES},
         {L"SimplifiedShowTrad", FC_OPT_SHOW_TRAD},
+        {L"CtrlPunct", FC_OPT_CTRL_PUNCT},
     };
     for (const auto& o : kOptions) {
         DWORD v = 0, size = sizeof(v);

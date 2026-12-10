@@ -68,6 +68,7 @@ const ID_SIMPLIFIED_TW: i32 = 120;
 const ID_SIMPLIFIED_TRAD: i32 = 121;
 const ID_TOGGLE_LABEL: i32 = 122;
 const ID_TOGGLE: i32 = 123;
+const ID_CTRL_PUNCT: i32 = 124;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -272,6 +273,7 @@ impl App {
         check(ID_SIMPLIFIED_TRAD, settings::get(settings::SIMPLIFIED_SHOW_TRAD) != 0);
         check(ID_CHARFIRST, settings::get(settings::CHAR_FIRST) != 0);
         check(ID_LEARNING, settings::get(settings::LEARNING) != 0);
+        check(ID_CTRL_PUNCT, settings::get(settings::CTRL_PUNCT) != 0);
         check(ID_AUTOSTART, settings::autostart());
         let rule = if settings::get(settings::WORD_RULE) == 2 { 1 } else { 0 };
         send(item(self.hwnd, ID_RULE), CB_SETCURSEL, rule, 0);
@@ -381,6 +383,7 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "候選字旁標出繁體原字", check, 0, ID_SIMPLIFIED_TRAD);
     create_child(hwnd, "BUTTON", "單字全碼優先（完整單字碼的字排在詞前面）", check, 0, ID_CHARFIRST);
     create_child(hwnd, "BUTTON", "從我的選字學習（選字偏好、自動造詞、接續）", check, 0, ID_LEARNING);
+    create_child(hwnd, "BUTTON", "Ctrl＋符號鍵打中文標點或全形符號（Ctrl+, →，  Ctrl+' →、  Ctrl+Shift+8 →＊，半形時也能用）", check, 0, ID_CTRL_PUNCT);
     create_child(hwnd, "BUTTON", "登入 Windows 時啟動方倉助手", check, 0, ID_AUTOSTART);
     let dropdown = (CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
     create_child(hwnd, "STATIC", "輸入方式：", 0, 0, ID_QUICK_LABEL);
@@ -512,7 +515,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 10 + (row + l.px(4)) * 5 + l.px(30) + row + l.px(8) + gap;
+    let opt_h = l.px(22) + row * 11 + (row + l.px(4)) * 5 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [
@@ -525,6 +528,7 @@ fn layout(hwnd: HWND) {
         ID_SIMPLIFIED_TRAD,
         ID_CHARFIRST,
         ID_LEARNING,
+        ID_CTRL_PUNCT,
         ID_AUTOSTART,
     ] {
         let indent = if matches!(id, ID_IDIOM_PREFIX | ID_SIMPLIFIED_TW | ID_SIMPLIFIED_TRAD) { l.px(18) } else { 0 };
@@ -603,6 +607,7 @@ fn on_option(hwnd: HWND, id: i32) {
         ID_SIMPLIFIED_TRAD => settings::set(settings::SIMPLIFIED_SHOW_TRAD, checked as u32),
         ID_CHARFIRST => settings::set(settings::CHAR_FIRST, checked as u32),
         ID_LEARNING => settings::set(settings::LEARNING, checked as u32),
+        ID_CTRL_PUNCT => settings::set(settings::CTRL_PUNCT, checked as u32),
         ID_AUTOSTART => settings::set_autostart(checked),
         ID_RULE => {
             let sel = send(item(hwnd, ID_RULE), CB_GETCURSEL, 0, 0);
@@ -890,7 +895,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 830 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 860 * dpi / 96 };
             0
         }
         WM_COMMAND => {
@@ -906,6 +911,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 | ID_SIMPLIFIED_TRAD
                 | ID_CHARFIRST
                 | ID_LEARNING
+                | ID_CTRL_PUNCT
                 | ID_AUTOSTART
                     if code == BN_CLICKED =>
                 {
@@ -1092,7 +1098,7 @@ pub fn run(args: Args) -> i32 {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            930,
+            960,
             null_mut(),
             null_mut(),
             hinstance(),
