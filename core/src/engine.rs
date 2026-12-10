@@ -29,6 +29,11 @@
 //! 詞碼只用主碼表算）。簡易（速成）模式下，單字碼是主碼表的首碼加尾碼，
 //! 詞是連打各字的簡易碼（最多 6 碼）。選取文字或組字區有字時，[`Engine::add_word`] 可手動加詞。
 //!
+//! 格式轉換模式與成語快打模式（[`SpecialMode`]，見 docs/design/格式轉換規劃-v0.2.md、成語快打規劃-v0.3.md）：
+//! 中文模式下連按兩下句點進出格式轉換、連按兩下逗號進出成語快打（功能要先在設定裡開啟）。
+//! 進入時組字區的字先送出；模式中組字區前面有【數】／【成】標籤，候選窗有標題。
+//! 選了寫法或成語就送出並離開模式；Esc 先清空輸入、再按一次離開。
+//!
 //! 其他規則同 M1：標點跟著全半形（半形放行、全形輸出中文標點）、`` ` `` 開啟符號選單；
 //! Shift+空白切換全半形；Ctrl、Alt 組合鍵一律放行；英文模式全部放行（全形時輸出全形）。
 //! 中英切換（單按 Shift）由文字服務偵測，呼叫 [`Engine::set_mode`]。
@@ -37,6 +42,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::fcd::{Dict, TableId, MAX_CODE_LEN};
+use crate::convert::{self, DateTime};
 use crate::idiom::{self, Place};
 use crate::learn::{self, AddWord, Event, UserData, RUN_GAP_MS, USAGE_WEIGHT};
 use crate::punct;
@@ -71,10 +77,13 @@ const MAX_GROUP: usize = 4;
 const MAX_ASSOC: usize = 9;
 /// 成語快打最多列幾句。
 const MAX_IDIOMS: usize = 45;
-/// 聯想詞清單第一頁最多放幾句成語（其餘位置給一般聯想詞）。
-const IDIOM_FIRST_PAGE: usize = 5;
-/// 連按兩下逗號鍵切換成語快打：兩下的間隔上限（毫秒）。
+/// 成語快打的關鍵字最多幾個字。
+pub const MAX_IDIOM_KEYS: usize = 2;
+/// 連按兩下逗號（成語快打）或句點（格式轉換）：兩下的間隔上限（毫秒）。
 pub const COMMA_TOGGLE_MS: u64 = 500;
+/// 模式標籤（組字區最前面，不會送出）。
+pub const CONVERT_LABEL: &str = "【數】";
+pub const IDIOM_LABEL: &str = "【成】";
 /// 自動挑字時，單獨成段的候選每往後一名扣的分數（讓首選在沒有詞可組時維持首選）。
 const RANK_PENALTY: f64 = 1.0;
 
@@ -82,6 +91,24 @@ const RANK_PENALTY: f64 = 1.0;
 pub const ATTR_INPUT: u8 = 0;
 pub const ATTR_CONVERTED: u8 = 1;
 pub const ATTR_TARGET: u8 = 2;
+
+/// 特殊輸入模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialMode {
+    /// 一般打字。
+    None,
+    /// 格式轉換：只收半形英數符號，列出轉換後的寫法。
+    Convert,
+    /// 成語快打：打的一兩個字是找成語的關鍵字。
+    Idiom,
+}
+
+/// 進出模式的事件（文字服務據此換圖示、顯示提示）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeEvent {
+    pub mode: SpecialMode,
+    pub entered: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -168,7 +195,7 @@ pub struct Options {
     pub tables: Tables,
     /// 簡易（速成）：單字碼為主碼表的首碼加尾碼。
     pub quick: bool,
-    /// 成語快打：選字後依游標前一兩個字列出成語。
+    /// 成語快打：可以連按兩下逗號進入成語快打模式。
     pub idiom: bool,
     /// 成語快打只用一個字比對時，只找以它開頭的成語（預設比對任何位置）。
     pub idiom_prefix_only: bool,
@@ -180,6 +207,12 @@ pub struct Options {
     pub show_traditional: bool,
     /// 中文模式 Ctrl＋符號鍵送出中文標點或全形符號（Ctrl+, →「，」、Ctrl+Shift+8 →「＊」），半形模式也能用。
     pub ctrl_punct: bool,
+    /// 格式轉換：可以連按兩下句點進入格式轉換模式。
+    pub convert: bool,
+    /// 格式轉換要列出的類別（[`crate::convert`] 的 KIND_*）。
+    pub convert_kinds: u32,
+    /// 格式轉換的日期，民國年寫法排在西元前面。
+    pub convert_roc_first: bool,
 }
 
 impl Default for Options {
@@ -198,6 +231,9 @@ impl Default for Options {
             tw_phrases: true,
             show_traditional: true,
             ctrl_punct: true,
+            convert: false,
+            convert_kinds: convert::KIND_ALL,
+            convert_roc_first: true,
         }
     }
 }
@@ -216,8 +252,10 @@ pub enum CandidateKind {
     Association,
     /// 符號表的分類清單或區塊清單中的一項（選了就切過去）。
     Category,
-    /// 成語快打的成語（和聯想詞一樣以 Shift+數字選取）。
+    /// 成語快打模式的成語。
     Idiom,
+    /// 格式轉換模式的寫法；code 欄放類別名稱（「日期」…）。
+    Format,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +279,8 @@ enum Panel {
     Segment(usize),
     /// 聯想詞。
     Assoc,
+    /// 格式轉換或成語快打模式的清單。
+    Special,
 }
 
 /// 組字區的一段：一次選字放入的字或詞，或一個標點。
@@ -311,6 +351,20 @@ enum Action {
     DeleteAfter,
     EditSegment,
     PickAssoc(usize),
+    /// 格式轉換：加一個字元、刪最後一個字元。
+    ConvPush(char),
+    ConvPop,
+    /// 模式中選第 n 個（寫法或成語）：送出並離開模式。
+    SpecialPick(usize),
+    /// 模式中按 Esc：有輸入就清空，沒有就離開模式。
+    SpecialEsc,
+}
+
+/// 動作的種類：只移動反白的不重算模式清單。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Move,
+    Other,
 }
 
 pub struct Engine {
@@ -347,37 +401,40 @@ pub struct Engine {
     run: String,
     /// 符號表。
     sym: SymbolState,
-    /// 聯想詞清單中成語的選法，與 candidates 同序；一般聯想詞為 None。
-    idiom_picks: Vec<Option<IdiomPick>>,
-    /// 剛打的「，」：0.5 秒內再按一次逗號就拿掉它並切換成語快打。
+    /// 剛打的「，」或「。」：0.5 秒內再按一次同一個鍵就拿掉它並進入成語快打或格式轉換。
     comma_hold: Option<CommaHold>,
-    /// 連按兩下逗號切換了成語快打（新的開關狀態），等文字服務取走。
-    idiom_toggled: Option<bool>,
-    /// 正在處理的鍵是逗號（可能是連按兩下的第一下）。
-    comma_gesture: bool,
-}
-
-/// 選了成語之後怎麼放入。
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct IdiomPick {
-    /// 取代游標前幾個漢字（0 表示接在後面）。
-    replace: usize,
-    /// 放入的文字。
-    text: String,
+    /// 正在處理的鍵是逗號或句點（可能是連按兩下的第一下）。
+    comma_gesture: Option<char>,
+    /// 目前的特殊模式。
+    special: SpecialMode,
+    /// 格式轉換模式打的字。
+    conv_buf: String,
+    /// 模式中上一下逗號或句點的時間（連按兩下離開或換模式）。
+    special_tap: Option<(char, u64)>,
+    /// 進出模式的事件，等文字服務取走。
+    mode_event: Option<ModeEvent>,
+    /// 本地時間與 UTC 的差（分鐘），格式轉換的「今天」「現在」用。
+    utc_offset_min: i32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommaHold {
-    /// 「，」在組字區的第幾段。
+    /// 「，」（或「。」）在組字區的第幾段。
     idx: usize,
     ms: u64,
-    /// 「，」本來會直接送出，先留在組字區等第二下；沒等到就送出。
+    /// 本來會直接送出，先留在組字區等第二下；沒等到就送出。
     deferred: bool,
+    /// 哪個鍵：',' 或 '.'。
+    key: char,
 }
 
-/// 逗號鍵放入的字：全形「，」或半形「,」。
-fn is_comma(s: &str) -> bool {
-    s == "，" || s == ","
+/// 逗號或句點鍵放入的字：全形「，」「。」或半形「,」「.」。
+fn is_tap_text(s: &str, key: char) -> bool {
+    match key {
+        ',' => s == "，" || s == ",",
+        '.' => s == "。" || s == ".",
+        _ => false,
+    }
 }
 
 fn is_wildcard(c: char) -> bool {
@@ -436,10 +493,13 @@ impl Engine {
             chain_broken: false,
             run: String::new(),
             sym: SymbolState::default(),
-            idiom_picks: Vec::new(),
             comma_hold: None,
-            idiom_toggled: None,
-            comma_gesture: false,
+            comma_gesture: None,
+            special: SpecialMode::None,
+            conv_buf: String::new(),
+            special_tap: None,
+            mode_event: None,
+            utc_offset_min: 480,
         }
     }
 
@@ -641,6 +701,10 @@ impl Engine {
     /// 改選項。關掉組字區時，組字區裡的字立即送出。
     pub fn set_options(&mut self, opts: Options) {
         self.comma_hold = None;
+        // 關掉功能時離開它的模式。
+        if (self.special == SpecialMode::Convert && !opts.convert) || (self.special == SpecialMode::Idiom && !opts.idiom) {
+            self.leave_special(true);
+        }
         let tables_changed = opts.tables != self.opts.tables || opts.quick != self.opts.quick;
         self.opts = opts;
         if tables_changed {
@@ -651,11 +715,14 @@ impl Engine {
                 self.close_panel();
             }
         }
-        if !opts.association && !opts.idiom && self.panel == Panel::Assoc {
+        if !opts.association && self.panel == Panel::Assoc {
             self.close_panel();
         }
         if self.panel == Panel::Code {
             self.refresh_candidates();
+        }
+        if self.special != SpecialMode::None && self.code.is_empty() {
+            self.refresh_special();
         }
         self.finish();
     }
@@ -671,6 +738,14 @@ impl Engine {
 
     /// 設定中英與全半形。切到英文時，組字區的字與打到一半的碼（當英文）送出。
     pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode.chinese && !mode.chinese && self.special != SpecialMode::None {
+            // 格式轉換打的字原樣送出；成語快打的關鍵字丟掉。
+            if self.special == SpecialMode::Convert && !self.conv_buf.is_empty() {
+                let raw = std::mem::take(&mut self.conv_buf);
+                self.push_commit(&raw);
+            }
+            self.leave_special(true);
+        }
         if self.mode.chinese && !mode.chinese {
             if !self.code.is_empty() {
                 let raw = std::mem::take(&mut self.code);
@@ -686,7 +761,10 @@ impl Engine {
 
     /// 組字區有內容（打到一半的碼、放入的字、或開著符號選單）。
     pub fn is_composing(&self) -> bool {
-        !self.code.is_empty() || !self.segments.is_empty() || self.panel == Panel::Symbols
+        self.special != SpecialMode::None
+            || !self.code.is_empty()
+            || !self.segments.is_empty()
+            || self.panel == Panel::Symbols
     }
 
     /// 目前輸入的倉頡碼（ASCII 小寫與萬用字元）。
@@ -705,8 +783,11 @@ impl Engine {
 
     /// 組字區要顯示的文字：游標前的字、正在打的字根、游標後的字。
     pub fn preedit(&self) -> String {
+        if self.special == SpecialMode::Convert {
+            return format!("{CONVERT_LABEL}{}", self.conv_buf);
+        }
         let shown = self.display_segments();
-        let mut s = String::new();
+        let mut s = String::from(self.label());
         for t in &shown[..self.cursor] {
             s.push_str(t);
         }
@@ -719,8 +800,20 @@ impl Engine {
 
     /// 組字區中游標的位置（UTF-16 單位）：在正在打的字根之後。
     pub fn preedit_caret(&self) -> usize {
+        if self.special == SpecialMode::Convert {
+            return self.preedit().encode_utf16().count();
+        }
         let before: usize = self.display_segments()[..self.cursor].iter().map(|s| s.encode_utf16().count()).sum();
-        before + self.input_display().encode_utf16().count()
+        self.label().encode_utf16().count() + before + self.input_display().encode_utf16().count()
+    }
+
+    /// 模式標籤：格式轉換「【數】」、成語快打「【成】」，一般為空字串。
+    fn label(&self) -> &'static str {
+        match self.special {
+            SpecialMode::None => "",
+            SpecialMode::Convert => CONVERT_LABEL,
+            SpecialMode::Idiom => IDIOM_LABEL,
+        }
     }
 
     // ---- 打繁出簡 ----
@@ -806,7 +899,12 @@ impl Engine {
 
     /// 組字區每個 UTF-16 單位的顯示屬性（ATTR_*），長度與 [`Engine::preedit`] 相同。
     pub fn preedit_attrs(&self) -> Vec<u8> {
-        let mut v = Vec::new();
+        // 模式標籤用「正在改的字」的樣式（粗底線），和一般組字區分開。
+        let mut v: Vec<u8> = std::iter::repeat_n(ATTR_TARGET, self.label().encode_utf16().count()).collect();
+        if self.special == SpecialMode::Convert {
+            v.extend(std::iter::repeat_n(ATTR_INPUT, self.conv_buf.encode_utf16().count()));
+            return v;
+        }
         let shown = self.display_segments();
         let seg_attr = |i: usize| if self.panel == Panel::Segment(i) { ATTR_TARGET } else { ATTR_CONVERTED };
         for (i, t) in shown[..self.cursor].iter().enumerate() {
@@ -830,7 +928,7 @@ impl Engine {
 
     /// 候選清單是否該顯示。
     pub fn candidates_visible(&self) -> bool {
-        self.panel != Panel::Closed && !self.candidates.is_empty()
+        self.special != SpecialMode::None || (self.panel != Panel::Closed && !self.candidates.is_empty())
     }
 
     /// 目前顯示的是聯想詞（以 Shift+數字選取）。
@@ -876,7 +974,8 @@ impl Engine {
     fn base_comment(&self, index: usize) -> String {
         match self.candidates().get(index) {
             Some(c) if c.kind == CandidateKind::Association => "聯想詞：Shift＋數字".to_string(),
-            Some(c) if c.kind == CandidateKind::Idiom => "成語：Shift＋數字".to_string(),
+            Some(c) if c.kind == CandidateKind::Idiom => "成語".to_string(),
+            Some(c) if c.kind == CandidateKind::Format => c.code.clone(),
             Some(c) if self.panel == Panel::Symbols => self.symbol_comment(c),
             // 簡易模式：單字顯示完整倉頡碼的字根，方便學全碼。
             Some(c) if self.quick_active() && c.kind == CandidateKind::Char => {
@@ -890,6 +989,7 @@ impl Engine {
 
     /// 清掉一切（不送出）。模式與選項不變。
     pub fn reset(&mut self) {
+        self.leave_special(false);
         self.code.clear();
         self.segments.clear();
         self.cursor = 0;
@@ -905,6 +1005,8 @@ impl Engine {
     /// 送出組字區已選好的字（不含打到一半的碼），清掉其餘狀態。
     /// 焦點切換、應用程式結束組字時用，避免使用者選好的字消失。
     pub fn flush(&mut self) {
+        // 模式中打的字（格式轉換的輸入、成語的關鍵字）不送出。
+        self.leave_special(false);
         self.comma_hold = None;
         self.code.clear();
         self.close_panel();
@@ -920,7 +1022,11 @@ impl Engine {
         if index >= self.candidates().len() {
             return false;
         }
-        let action = if self.panel == Panel::Assoc { Action::PickAssoc(index) } else { Action::Choose(index, true, None) };
+        let action = match self.panel {
+            Panel::Assoc => Action::PickAssoc(index),
+            Panel::Special => Action::SpecialPick(index),
+            _ => Action::Choose(index, true, None),
+        };
         self.apply(action);
         true
     }
@@ -943,7 +1049,6 @@ impl Engine {
         }
         self.panel = Panel::Closed;
         self.candidates.clear();
-        self.idiom_picks.clear();
         self.highlight = 0;
     }
 
@@ -1081,15 +1186,13 @@ impl Engine {
         self.panel = if self.candidates.is_empty() { Panel::Closed } else { Panel::Code };
     }
 
-    /// 聯想詞清單：游標前（或最後送出）的一兩個漢字開頭的詞，取剩下的部分；
-    /// 開了成語快打時再加上含有這些字的成語。
+    /// 聯想詞清單：游標前（或最後送出）的一兩個漢字開頭的詞，取剩下的部分。
     fn open_association(&mut self) {
         self.close_panel();
-        if !self.code.is_empty() || !(self.opts.association || self.idiom_active()) {
+        if !self.code.is_empty() || !self.opts.association || self.special != SpecialMode::None {
             return;
         }
-        let in_preedit = !self.segments.is_empty();
-        let source = if in_preedit {
+        let source = if !self.segments.is_empty() {
             self.segments[..self.cursor].iter().map(|s| s.text.as_str()).collect::<String>()
         } else {
             self.last_commit.clone()
@@ -1098,32 +1201,10 @@ impl Engine {
         if tail.is_empty() {
             return;
         }
-        let words = if self.opts.association { self.word_associations(&tail) } else { Vec::new() };
-        let idioms = if self.idiom_active() { self.idiom_candidates(&tail, in_preedit) } else { Vec::new() };
-        // 第一頁：最多 IDIOM_FIRST_PAGE 句成語，其餘給一般聯想詞；之後的頁全是成語。
-        let n_words = words.len().min(PAGE_SIZE - idioms.len().min(IDIOM_FIRST_PAGE));
-        let n_first = idioms.len().min(PAGE_SIZE - n_words);
-        let mut items = Vec::new();
-        let mut picks = Vec::new();
-        let mut idioms = idioms.into_iter();
-        for (c, p) in idioms.by_ref().take(n_first) {
-            items.push(c);
-            picks.push(Some(p));
-        }
-        for c in words.into_iter().take(n_words) {
-            items.push(c);
-            picks.push(None);
-        }
-        for (c, p) in idioms {
-            items.push(c);
-            picks.push(Some(p));
-        }
-        let keep = self.dedupe_shown(&mut items);
-        let mut it = keep.iter();
-        picks.retain(|_| *it.next().unwrap_or(&true));
+        let mut items = self.word_associations(&tail);
+        self.dedupe_shown(&mut items);
         if !items.is_empty() {
             self.candidates = items;
-            self.idiom_picks = picks;
             self.panel = Panel::Assoc;
         }
     }
@@ -1162,41 +1243,27 @@ impl Engine {
         items
     }
 
-    /// 成語快打開著（密碼欄位不用）。
-    fn idiom_active(&self) -> bool {
-        self.opts.idiom && !self.private
-    }
-
-    /// 含有 tail（一兩個漢字）的成語，排好序。
+    /// 含有關鍵字（一兩個漢字）的成語，排好序。
     ///
-    /// 在組字區裡（replace）：兩個字依序出現在成語任何位置的先列，再列含有最後一個字的
-    /// （預設任何位置，選項可改成只比對開頭）；選了就取代這些字。
-    /// 字已經送出時：只能接在後面，所以只列以這些字開頭的成語，選了放入剩下的部分。
-    #[allow(clippy::type_complexity)]
-    fn idiom_candidates(&self, tail: &str, replace: bool) -> Vec<(CandidateItem, IdiomPick)> {
-        let chars: Vec<char> = tail.chars().collect();
-        let mut keys: Vec<String> = Vec::new();
-        if chars.len() == 2 {
-            keys.push(tail.to_string());
+    /// 兩個字依序出現在成語任何位置的先列，再列含有最後一個字的
+    /// （預設任何位置，選項可改成只比對開頭）。
+    fn idiom_candidates(&self, keys: &str) -> Vec<CandidateItem> {
+        let chars: Vec<char> = keys.chars().collect();
+        let Some(&last) = chars.last() else { return Vec::new() };
+        let mut patterns: Vec<String> = Vec::new();
+        if chars.len() >= 2 {
+            patterns.push(chars[chars.len() - 2..].iter().collect());
         }
-        keys.push(chars[chars.len() - 1].to_string());
+        patterns.push(last.to_string());
         let now = self.now();
-        let mut found: Vec<(f64, u8, u32, bool, bool, u32, CandidateItem, IdiomPick)> = Vec::new();
-        for key in keys {
+        let mut found: Vec<(f64, u8, u32, bool, bool, u32, CandidateItem)> = Vec::new();
+        for key in patterns {
             let n = key.chars().count();
-            let anywhere = replace && (n == 2 || !self.opts.idiom_prefix_only);
+            let anywhere = n == 2 || !self.opts.idiom_prefix_only;
             for f in idiom::find(&self.dict, &key, anywhere) {
                 if found.iter().any(|x| x.6.text == f.text) {
                     continue;
                 }
-                let pick = if replace {
-                    IdiomPick { replace: n, text: f.text.clone() }
-                } else {
-                    match f.text.strip_prefix(key.as_str()) {
-                        Some(rest) if !rest.is_empty() => IdiomPick { replace: 0, text: rest.to_string() },
-                        _ => continue,
-                    }
-                };
                 let (freq, main, num) = idiom::unpack(f.value);
                 let u = self.user.usage(&f.text, now);
                 let learned = if u >= 0.05 { u } else { 0.0 };
@@ -1210,7 +1277,7 @@ impl Engine {
                 };
                 let four = idiom::han_chars(&f.text).len() == 4;
                 let item = CandidateItem { text: f.text.clone(), code: String::new(), kind: CandidateKind::Idiom, freq };
-                found.push((learned, rank, freq, four, main, num, item, pick));
+                found.push((learned, rank, freq, four, main, num, item));
             }
         }
         // 排序：學過的（分數高的先）＞比對等級＞詞頻＞四字＞主條＞編號。
@@ -1223,7 +1290,7 @@ impl Engine {
                 .then(a.5.cmp(&b.5))
         });
         found.truncate(MAX_IDIOMS);
-        found.into_iter().map(|x| (x.6, x.7)).collect()
+        found.into_iter().map(|x| x.6).collect()
     }
 
     // ---- 組字區 ----
@@ -1311,6 +1378,10 @@ impl Engine {
 
     /// 組字區關閉時：放入的字立即送出。
     fn finish(&mut self) {
+        // 模式中組字區放的是關鍵字，不送出。
+        if self.special != SpecialMode::None {
+            return;
+        }
         if !self.opts.preedit && self.code.is_empty() && !matches!(self.panel, Panel::Segment(_)) {
             match self.comma_hold {
                 // 等第二下逗號的「，」先留著，其餘送出。
@@ -1326,49 +1397,179 @@ impl Engine {
         }
     }
 
-    // ---- 成語快打 ----
+    // ---- 格式轉換與成語快打模式 ----
 
-    /// 放入選中的成語：在組字區裡取代游標前的字，或接在已送出的字後面。
-    fn pick_idiom(&mut self, idiom: &str, pick: IdiomPick) {
-        // 記住選過的成語（用它的詞碼記，下次排前面；打詞碼時也排前面）。
-        if let Some(code) = self.dict.codes_of(self.words_table(), idiom).into_iter().next() {
-            self.learn_pick(&code, idiom);
+    /// 目前的特殊模式。
+    pub fn special_mode(&self) -> SpecialMode {
+        self.special
+    }
+
+    /// 取走進出模式的事件（文字服務據此換圖示、顯示提示）。
+    pub fn take_mode_event(&mut self) -> Option<ModeEvent> {
+        self.mode_event.take()
+    }
+
+    /// 設定本地時間與 UTC 的差（分鐘），格式轉換的「今天」「現在」用。
+    pub fn set_utc_offset(&mut self, minutes: i32) {
+        self.utc_offset_min = minutes.clamp(-24 * 60, 24 * 60);
+    }
+
+    /// 這個模式的功能有沒有開。
+    fn special_allowed(&self, mode: SpecialMode) -> bool {
+        let on = match mode {
+            SpecialMode::None => return true,
+            SpecialMode::Convert => self.opts.convert,
+            SpecialMode::Idiom => self.opts.idiom,
+        };
+        on && self.mode.chinese && !self.private
+    }
+
+    /// 進入或離開模式（右鍵選單用）：已在這個模式就離開，否則進入（功能沒開、英文模式、密碼欄位時不行）。
+    /// 狀態有變時回傳 true。
+    pub fn toggle_special(&mut self, mode: SpecialMode) -> bool {
+        if mode == SpecialMode::None || (self.special == mode) {
+            if self.special == SpecialMode::None {
+                return false;
+            }
+            self.leave_special(true);
+            return true;
         }
+        if !self.special_allowed(mode) {
+            return false;
+        }
+        self.comma_hold = None;
+        self.enter_special(mode);
+        true
+    }
+
+    /// 進入模式：組字區的字先送出，打到一半的碼丟掉。
+    fn enter_special(&mut self, mode: SpecialMode) {
+        if self.special != SpecialMode::None {
+            self.leave_special(true);
+        }
+        self.code.clear();
+        self.close_panel();
+        self.commit_segments();
+        self.finish_run();
         self.not_single();
         self.break_chain();
-        if pick.replace > 0 && !self.segments.is_empty() {
-            self.remove_chars_before_cursor(pick.replace);
-            self.insert(Segment::fixed(pick.text, false));
-            self.enforce_limit();
-        } else if self.opts.preedit && !self.segments.is_empty() {
-            self.insert(Segment::fixed(pick.text, false));
-            self.enforce_limit();
-        } else {
-            self.push_commit(&pick.text);
+        self.special = mode;
+        self.conv_buf.clear();
+        self.special_tap = None;
+        self.mode_event = Some(ModeEvent { mode, entered: true });
+        self.refresh_special();
+    }
+
+    /// 離開模式，丟掉模式中打的字。notify 時記下事件給文字服務。
+    fn leave_special(&mut self, notify: bool) {
+        if self.special == SpecialMode::None {
+            return;
+        }
+        let mode = self.special;
+        self.special = SpecialMode::None;
+        self.conv_buf.clear();
+        self.special_tap = None;
+        self.code.clear();
+        self.segments.clear();
+        self.cursor = 0;
+        self.close_panel();
+        if notify {
+            self.mode_event = Some(ModeEvent { mode, entered: false });
         }
     }
 
-    /// 刪掉組字區游標前的 n 個字（可能只刪一段的後半）。
-    fn remove_chars_before_cursor(&mut self, n: usize) {
-        let mut left = n;
-        while left > 0 && self.cursor > 0 {
-            let i = self.cursor - 1;
-            let count = self.segments[i].text.chars().count();
-            if count <= left {
-                self.segments.remove(i);
-                self.cursor -= 1;
-                left -= count;
-            } else {
-                let keep: String = self.segments[i].text.chars().take(count - left).collect();
-                self.segments[i] = Segment::fixed(keep, false);
-                left = 0;
+    /// 成語快打的關鍵字（組字區裡的字）。
+    fn idiom_keys(&self) -> String {
+        self.segments.iter().flat_map(|s| s.text.chars()).filter(|&c| is_han(c)).collect()
+    }
+
+    /// 現在的本地時間。
+    fn local_now(&self) -> DateTime {
+        DateTime::from_unix_ms(self.now(), self.utc_offset_min)
+    }
+
+    /// 重新列出模式的清單：格式轉換的寫法（原樣放最後），或成語。
+    fn refresh_special(&mut self) {
+        self.highlight = 0;
+        self.candidates.clear();
+        self.panel = Panel::Special;
+        match self.special {
+            SpecialMode::None => self.panel = Panel::Closed,
+            SpecialMode::Convert => {
+                if self.conv_buf.is_empty() {
+                    return;
+                }
+                let ctx = convert::Ctx {
+                    now: self.local_now(),
+                    kinds: self.opts.convert_kinds,
+                    roc_first: self.opts.convert_roc_first,
+                };
+                for c in convert::convert(&self.conv_buf, &ctx) {
+                    self.candidates.push(CandidateItem {
+                        text: c.text,
+                        code: c.label.to_string(),
+                        kind: CandidateKind::Format,
+                        freq: 0,
+                    });
+                }
+                let raw_label = if convert::calc_failed(&self.conv_buf) { "原樣（無法計算）" } else { "原樣" };
+                self.candidates.push(CandidateItem {
+                    text: self.conv_buf.clone(),
+                    code: raw_label.to_string(),
+                    kind: CandidateKind::Format,
+                    freq: 0,
+                });
+            }
+            SpecialMode::Idiom => {
+                let keys = self.idiom_keys();
+                if !keys.is_empty() {
+                    let mut items = self.idiom_candidates(&keys);
+                    self.dedupe_shown(&mut items);
+                    self.candidates = items;
+                }
             }
         }
     }
 
-    /// 連按兩下逗號切換了成語快打時，取走新的開關狀態（文字服務據此存設定、顯示提示）。
-    pub fn take_idiom_toggle(&mut self) -> Option<bool> {
-        self.idiom_toggled.take()
+    /// 模式的標題（候選窗最上面一行）；不在模式中為 None。
+    pub fn mode_header(&self) -> Option<String> {
+        match self.special {
+            SpecialMode::None => None,
+            SpecialMode::Convert => Some("格式轉換　Esc 離開".into()),
+            SpecialMode::Idiom => Some("成語快打　Esc 離開".into()),
+        }
+    }
+
+    /// 模式中沒有候選時的提示文字。
+    pub fn mode_hint(&self) -> String {
+        match self.special {
+            SpecialMode::Convert if self.conv_buf.is_empty() => "打數字、日期、時間或算式；t＝今天、n＝現在".into(),
+            SpecialMode::Idiom if self.code.is_empty() && self.candidates().is_empty() => {
+                let keys = self.idiom_keys();
+                if keys.is_empty() {
+                    "打一兩個字找成語".into()
+                } else {
+                    format!("找不到含「{}」的成語", self.shown(&keys))
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// 模式中選了第 i 個：送出寫法或成語，離開模式。
+    fn special_pick(&mut self, i: usize) {
+        let Some(cand) = self.candidates().get(i).cloned() else { return };
+        let text = cand.text;
+        if self.special == SpecialMode::Idiom {
+            // 記住選過的成語（用它的詞碼記，下次排前面；打詞碼時也排前面）。
+            if let Some(code) = self.dict.codes_of(self.words_table(), &text).into_iter().next() {
+                self.learn_pick(&code, &text);
+            }
+        }
+        self.leave_special(true);
+        self.not_single();
+        self.break_chain();
+        self.push_commit(&text);
     }
 
     /// 有剛打的「，」在等第二下逗號。
@@ -1376,7 +1577,7 @@ impl Engine {
         self.comma_hold.is_some()
     }
 
-    /// 時間到了：等第二下逗號的「，」不再等。本來要直接送出的就送出。
+    /// 時間到了：等第二下的「，」「。」不再等。本來要直接送出的就送出。
     /// 狀態有變（組字區或送出文字要更新）時回傳 true。
     pub fn tick(&mut self) -> bool {
         match self.comma_hold {
@@ -1395,8 +1596,8 @@ impl Engine {
         }
     }
 
-    /// 第二下逗號：拿掉第一下放的「，」，切換成語快打。
-    fn toggle_by_comma(&mut self, h: CommaHold) {
+    /// 第二下逗號（句點）：拿掉第一下放的字，進入成語快打（格式轉換）。
+    fn enter_by_tap(&mut self, h: CommaHold) {
         self.close_panel();
         if h.idx < self.segments.len() {
             self.segments.remove(h.idx);
@@ -1404,8 +1605,62 @@ impl Engine {
                 self.cursor -= 1;
             }
         }
-        self.opts.idiom = !self.opts.idiom;
-        self.idiom_toggled = Some(self.opts.idiom);
+        let mode = if h.key == '.' { SpecialMode::Convert } else { SpecialMode::Idiom };
+        self.enter_special(mode);
+    }
+
+    /// 模式中的逗號、句點：0.5 秒內連按兩下同一個鍵就離開模式（或換到另一個模式）。
+    /// 處理掉了回傳 true。
+    fn special_double_tap(&mut self, k: &KeyInput) -> bool {
+        let tap = match k.key {
+            Key::Char(c @ (',' | '.')) if !k.shift && !k.ctrl && !k.alt => Some(c),
+            _ => None,
+        };
+        let Some(c) = tap else {
+            self.special_tap = None;
+            return false;
+        };
+        let now = self.now();
+        if let Some((prev, ms)) = self.special_tap {
+            if prev == c && now.saturating_sub(ms) <= COMMA_TOGGLE_MS {
+                self.special_tap = None;
+                // 格式轉換：第一下已放進輸入，拿掉。
+                if self.special == SpecialMode::Convert && self.conv_buf.ends_with(c) {
+                    self.conv_buf.pop();
+                }
+                let target = if c == '.' { SpecialMode::Convert } else { SpecialMode::Idiom };
+                if target == self.special || !self.special_allowed(target) {
+                    self.leave_special(true);
+                } else {
+                    self.enter_special(target);
+                }
+                return true;
+            }
+        }
+        self.special_tap = Some((c, now));
+        false
+    }
+
+    /// 成語快打的關鍵字超過上限時，只留前面的字。
+    fn cap_idiom_keys(&mut self) {
+        let mut left = MAX_IDIOM_KEYS;
+        let mut keep = Vec::new();
+        for seg in std::mem::take(&mut self.segments) {
+            if left == 0 {
+                break;
+            }
+            let n = seg.text.chars().count();
+            if n <= left {
+                left -= n;
+                keep.push(seg);
+            } else {
+                let text: String = seg.text.chars().take(left).collect();
+                left = 0;
+                keep.push(Segment::fixed(text, false));
+            }
+        }
+        self.segments = keep;
+        self.cursor = self.segments.len();
     }
 
     /// 重新挑選第 `at` 段附近（往前 ADJUST_WINDOW 段內）沒有鎖定的重碼字。
@@ -1525,12 +1780,13 @@ impl Engine {
     /// 不在組字時，一個可列印字元要輸出什麼；None 表示放行。
     ///
     /// 半形時符號鍵輸出半形（放行），全形時才輸出中文標點／全形字元，和傳統倉頡一樣。
-    /// 例外：中文模式半形的逗號由輸入法自己送出「,」，才能偵測連按兩下切換成語快打。
+    /// 例外：成語快打（格式轉換）開著時，中文模式半形的逗號（句點）由輸入法自己送出，
+    /// 才能偵測連按兩下進入模式。
     fn idle_output(&self, c: char) -> Option<String> {
         if self.mode.full_width {
             Some(self.punct_output(c))
-        } else if self.mode.chinese && c == ',' {
-            Some(",".into())
+        } else if self.mode.chinese && ((c == ',' && self.opts.idiom) || (c == '.' && self.opts.convert)) {
+            Some(c.to_string())
         } else {
             None
         }
@@ -1548,6 +1804,15 @@ impl Engine {
     }
 
     fn decide(&self, k: &KeyInput) -> Action {
+        if self.special != SpecialMode::None {
+            if k.ctrl || k.alt {
+                return Action::PassThrough;
+            }
+            return match self.special {
+                SpecialMode::Convert => self.decide_convert(k),
+                _ => self.decide_idiom(k),
+            };
+        }
         if let Some(p) = self.ctrl_punct(k) {
             return self.decide_ctrl_punct(p);
         }
@@ -1703,6 +1968,74 @@ impl Engine {
         }
     }
 
+    /// 模式中的移動鍵（清單）；不是移動鍵時 None。
+    fn decide_nav(&self, k: &KeyInput) -> Option<Action> {
+        let n = self.candidates().len();
+        Some(match k.key {
+            Key::Up | Key::Left => Action::MoveHighlight(-1),
+            Key::Down | Key::Right => Action::MoveHighlight(1),
+            Key::Tab if k.shift => Action::MoveHighlight(-1),
+            Key::Tab => Action::MoveHighlight(1),
+            Key::PageUp => Action::MovePage(-1),
+            Key::PageDown => Action::MovePage(1),
+            Key::Home => Action::HighlightTo(0),
+            Key::End => Action::HighlightTo(n.saturating_sub(1)),
+            _ => return None,
+        })
+    }
+
+    /// 格式轉換模式：可列印的半形字元都是輸入；方向鍵選、Space／Enter 送出。
+    fn decide_convert(&self, k: &KeyInput) -> Action {
+        if let Some(a) = self.decide_nav(k) {
+            return a;
+        }
+        match k.key {
+            Key::Char(c) if self.conv_buf.chars().count() < convert::MAX_INPUT => Action::ConvPush(c),
+            Key::Space | Key::Enter if !self.candidates().is_empty() => Action::SpecialPick(self.highlight),
+            Key::Backspace if !self.conv_buf.is_empty() => Action::ConvPop,
+            Key::Escape => Action::SpecialEsc,
+            _ => Action::Ignore,
+        }
+    }
+
+    /// 成語快打模式：照常打倉頡碼選字，選好的字是關鍵字；沒在打碼時數字鍵或 Space／Enter 選成語。
+    fn decide_idiom(&self, k: &KeyInput) -> Action {
+        if !self.code.is_empty() {
+            return match self.decide_code(k) {
+                // 模式中不打標點、不送出字母。
+                Action::Choose(_, _, Some(_)) | Action::CommitRawCode => Action::Ignore,
+                a => a,
+            };
+        }
+        if let Some(a) = self.decide_nav(k) {
+            return a;
+        }
+        let (start, len) = self.page();
+        match k.key {
+            Key::Char(c) if c.is_ascii_lowercase() => {
+                if self.idiom_keys().chars().count() < MAX_IDIOM_KEYS {
+                    Action::AppendCode(c)
+                } else {
+                    Action::Ignore
+                }
+            }
+            Key::Char(c @ '1'..='9') => {
+                let i = (c as usize) - ('1' as usize);
+                if i < len {
+                    Action::SpecialPick(start + i)
+                } else {
+                    Action::Ignore
+                }
+            }
+            Key::Char('-') => Action::MovePage(-1),
+            Key::Char('=') => Action::MovePage(1),
+            Key::Space | Key::Enter if !self.candidates().is_empty() => Action::SpecialPick(self.highlight),
+            Key::Backspace if !self.segments.is_empty() => Action::DeleteBefore,
+            Key::Escape => Action::SpecialEsc,
+            _ => Action::Ignore,
+        }
+    }
+
     /// 什麼都沒有（可能開著聯想詞）。
     fn decide_idle(&self, k: &KeyInput) -> Action {
         match k.key {
@@ -1715,6 +2048,10 @@ impl Engine {
     }
 
     fn apply(&mut self, action: Action) {
+        let action_kind = match action {
+            Action::MoveHighlight(_) | Action::MovePage(_) | Action::HighlightTo(_) | Action::Ignore => ActionKind::Move,
+            _ => ActionKind::Other,
+        };
         // 聯想詞在任何其他動作之前消失。
         if self.panel == Panel::Assoc && !matches!(action, Action::PickAssoc(_) | Action::Ignore) {
             self.close_panel();
@@ -1724,7 +2061,7 @@ impl Engine {
             Action::PassThrough | Action::Ignore => {}
             Action::ToggleFullWidth => self.mode.full_width = !self.mode.full_width,
             Action::AppendCode(c) => {
-                if matches!(self.panel, Panel::Segment(_)) {
+                if matches!(self.panel, Panel::Segment(_) | Panel::Special) {
                     self.close_panel();
                 }
                 self.code.push(c);
@@ -1759,13 +2096,14 @@ impl Engine {
                 self.open_association();
             }
             Action::Choose(i, manual, then) => self.choose(i, manual, then),
-            Action::Output(s) if self.comma_gesture => {
-                // 逗號：「，」先放進組字區，等看看有沒有第二下。
+            Action::Output(s) if self.comma_gesture.is_some() => {
+                // 逗號（句點）：「，」先放進組字區，等看看有沒有第二下。
                 self.not_single();
                 let deferred = !self.opts.preedit || self.segments.is_empty();
                 self.insert(Segment::fixed(s, true));
                 self.enforce_limit();
-                self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: self.now(), deferred });
+                let key = self.comma_gesture.unwrap_or(',');
+                self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: self.now(), deferred, key });
             }
             Action::Output(s) => {
                 self.not_single();
@@ -1844,13 +2182,6 @@ impl Engine {
             }
             Action::PickAssoc(i) => {
                 let Some(text) = self.candidates.get(i).map(|c| c.text.clone()) else { return };
-                if let Some(Some(pick)) = self.idiom_picks.get(i).cloned() {
-                    self.close_panel();
-                    self.pick_idiom(&text, pick);
-                    self.open_association();
-                    self.finish();
-                    return;
-                }
                 self.close_panel();
                 let prev = self.prev_han();
                 self.learn_follow(&prev, &text);
@@ -1863,6 +2194,33 @@ impl Engine {
                 }
                 self.open_association();
             }
+            Action::ConvPush(c) => {
+                self.conv_buf.push(c);
+            }
+            Action::ConvPop => {
+                self.conv_buf.pop();
+            }
+            Action::SpecialPick(i) => self.special_pick(i),
+            Action::SpecialEsc => {
+                if self.special == SpecialMode::Convert && !self.conv_buf.is_empty() {
+                    self.conv_buf.clear();
+                } else if self.special == SpecialMode::Idiom && !self.segments.is_empty() {
+                    self.segments.clear();
+                    self.cursor = 0;
+                } else {
+                    self.leave_special(true);
+                }
+            }
+        }
+        if self.special == SpecialMode::Idiom {
+            self.cap_idiom_keys();
+        }
+        // 模式中沒在打碼時，清單跟著輸入（或關鍵字）更新；只移動反白時不重算。
+        if self.special != SpecialMode::None
+            && self.code.is_empty()
+            && !matches!(action_kind, ActionKind::Move)
+        {
+            self.refresh_special();
         }
         self.finish();
     }
@@ -1933,9 +2291,9 @@ impl Engine {
                     self.insert(Segment::fixed(p.clone(), true));
                 }
                 self.enforce_limit();
-                if then.is_some() && self.comma_gesture {
+                if let (Some(_), Some(key)) = (&then, self.comma_gesture) {
                     let deferred = !self.opts.preedit;
-                    self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: now, deferred });
+                    self.comma_hold = Some(CommaHold { idx: self.cursor - 1, ms: now, deferred, key });
                 }
                 self.finish();
                 if then.is_none() {
@@ -1959,23 +2317,39 @@ impl Engine {
     /// 處理按鍵；回傳是否吃掉這個鍵。送出的文字可由 [`Engine::commit_text`] 取得。
     /// 放行的鍵也可能讓聯想詞消失（呼叫端應據此更新候選視窗）。
     pub fn process_key(&mut self, k: &KeyInput) -> bool {
-        let comma = self.mode.chinese && !k.shift && !k.ctrl && !k.alt && k.key == Key::Char(',');
+        if self.special != SpecialMode::None && self.special_double_tap(k) {
+            return true;
+        }
+        // 連按兩下的鍵：功能開著時的逗號（成語快打）與句點（格式轉換）。
+        let tap = match k.key {
+            Key::Char(c) if self.mode.chinese && !k.shift && !k.ctrl && !k.alt && self.special == SpecialMode::None => {
+                match c {
+                    ',' if self.special_allowed(SpecialMode::Idiom) => Some(','),
+                    '.' if self.special_allowed(SpecialMode::Convert) => Some('.'),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         if let Some(h) = self.comma_hold.take() {
             let in_time = self.now().saturating_sub(h.ms) <= COMMA_TOGGLE_MS;
-            if comma && in_time && self.code.is_empty() && self.segments.get(h.idx).is_some_and(|s| is_comma(&s.text)) {
-                self.toggle_by_comma(h);
-                self.finish();
+            if tap == Some(h.key)
+                && in_time
+                && self.code.is_empty()
+                && self.segments.get(h.idx).is_some_and(|s| is_tap_text(&s.text, h.key))
+            {
+                self.enter_by_tap(h);
                 return true;
             }
             self.settle_comma(h);
         }
         let action = self.decide(k);
-        let produces_comma = match &action {
-            Action::Output(s) => is_comma(s),
-            Action::Choose(_, _, Some(p)) => is_comma(p),
+        let produces_tap = tap.is_some_and(|t| match &action {
+            Action::Output(s) => is_tap_text(s, t),
+            Action::Choose(_, _, Some(p)) => is_tap_text(p, t),
             _ => false,
-        };
-        self.comma_gesture = comma && produces_comma;
+        });
+        self.comma_gesture = if produces_tap { tap } else { None };
         if action == Action::PassThrough {
             if self.panel == Panel::Assoc {
                 self.close_panel();
@@ -1988,7 +2362,7 @@ impl Engine {
             return false;
         }
         self.apply(action);
-        self.comma_gesture = false;
+        self.comma_gesture = None;
         true
     }
 }
@@ -2052,7 +2426,7 @@ mod tests {
         (Box::new(move || c.get()), t)
     }
 
-    // ---- 成語快打 ----
+    // ---- 成語快打模式 ----
 
     fn idiom_dict() -> Dict {
         use crate::fcd::{IDIOM_CHAR_ID, IDIOM_ID};
@@ -2083,107 +2457,190 @@ mod tests {
     fn idiom_engine(preedit: bool) -> Engine {
         let mut e = Engine::new(Arc::new(idiom_dict()));
         e.set_options(Options { preedit, idiom: true, ..Options::default() });
+        e.set_clock(fake_clock().0);
         e
+    }
+
+    /// 連按兩下（中間 100 毫秒）。
+    fn double_tap(e: &mut Engine, now: &std::cell::Cell<u64>, c: char) {
+        e.process_key(&KeyInput::ch(c));
+        now.set(now.get() + 100);
+        assert!(e.process_key(&KeyInput::ch(c)));
     }
 
     #[test]
     fn idiom_off_by_default() {
         let mut e = Engine::new(Arc::new(idiom_dict()));
         assert!(!e.options().idiom);
+        assert!(!e.toggle_special(SpecialMode::Idiom));
         type_str(&mut e, "mk");
         key(&mut e, Key::Space);
+        // 聯想詞不再混入成語。
         assert!(!texts(&e).iter().any(|t| t.chars().count() >= 4));
     }
 
     #[test]
-    fn idiom_one_char_anywhere_replaces_it() {
+    fn idiom_mode_one_char_anywhere() {
         let mut e = idiom_engine(true);
-        type_str(&mut e, "mk");
+        // 組字區有字時進入：先送出。
+        type_str(&mut e, "hqi");
         key(&mut e, Key::Space);
-        assert!(e.is_association());
+        assert!(e.toggle_special(SpecialMode::Idiom));
+        assert_eq!(take(&mut e), "我");
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
+        assert_eq!(e.take_mode_event(), Some(ModeEvent { mode: SpecialMode::Idiom, entered: true }));
+        assert_eq!(e.preedit(), "【成】");
+        assert!(e.is_composing());
+        assert!(e.candidates_visible());
+        assert_eq!(e.mode_header().as_deref(), Some("成語快打　Esc 離開"));
+        assert_eq!(e.mode_hint(), "打一兩個字找成語");
+        assert_eq!(e.preedit_attrs(), vec![ATTR_TARGET; 3]);
+        // 打碼：照常列字，選了是關鍵字，不送出。
+        type_str(&mut e, "mk");
+        assert_eq!(e.preedit(), "【成】一大");
+        assert_eq!(texts(&e), ["天"]);
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "");
+        assert_eq!(e.preedit(), "【成】天");
+        assert_eq!(e.preedit_caret(), 4);
         // 開頭符合的先，再來中間符合的；同等級依詞頻、主條、編號。
         assert_eq!(texts(&e), ["天下一家", "中文天下", "台中天下"]);
         assert_eq!(e.candidates()[0].kind, CandidateKind::Idiom);
-        assert_eq!(e.candidate_comment(0), "成語：Shift＋數字");
-        assert!(e.process_key(&KeyInput::shifted('@')));
-        assert_eq!(e.preedit(), "中文天下");
-        key(&mut e, Key::Escape);
-        key(&mut e, Key::Enter);
+        assert_eq!(e.candidate_comment(0), "成語");
+        assert_eq!(e.mode_hint(), "");
+        // 數字鍵選成語：送出並離開模式。
+        assert!(e.process_key(&KeyInput::ch('2')));
         assert_eq!(take(&mut e), "中文天下");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(e.take_mode_event(), Some(ModeEvent { mode: SpecialMode::Idiom, entered: false }));
+        assert!(!e.is_composing());
+        assert!(!e.is_association(), "選成語後不接聯想詞");
     }
 
     #[test]
-    fn idiom_prefix_only_option() {
+    fn idiom_mode_prefix_only_option() {
         let mut e = idiom_engine(true);
         e.set_options(Options { idiom_prefix_only: true, ..e.options() });
+        e.toggle_special(SpecialMode::Idiom);
         type_str(&mut e, "mk");
         key(&mut e, Key::Space);
         assert_eq!(texts(&e), ["天下一家"]);
     }
 
     #[test]
-    fn idiom_two_chars_first_and_word_associations_kept() {
-        let mut e = idiom_engine(true);
+    fn idiom_mode_two_chars_and_limit() {
+        let mut e = idiom_engine(false);
+        e.toggle_special(SpecialMode::Idiom);
         type_str(&mut e, "ir");
         key(&mut e, Key::Space);
-        // 第一頁：成語（最多 5 句）之後接一般聯想詞。
-        assert_eq!(texts(&e), ["台中天下", "灣", "北", "北市"]);
         type_str(&mut e, "l");
         key(&mut e, Key::Space);
-        assert_eq!(e.preedit(), "台中");
+        // 組字區關閉時關鍵字也留在組字區。
+        assert_eq!(take(&mut e), "");
+        assert_eq!(e.preedit(), "【成】台中");
         // 兩字「台中」符合的排在只有「中」符合的前面。
-        assert_eq!(texts(&e), ["台中天下", "中文天下", "文"]);
-        assert!(e.process_key(&KeyInput::shifted('!')));
-        assert_eq!(e.preedit(), "台中天下");
-    }
-
-    #[test]
-    fn idiom_replaces_only_part_of_a_word() {
-        let mut e = idiom_engine(true);
-        // 「今天」是一個詞（一段），成語只取代「天」。
-        type_str(&mut e, "onmk");
-        assert_eq!(texts(&e), ["侯", "今天"]);
-        assert!(e.process_key(&KeyInput::ch('2')));
-        assert_eq!(e.preedit(), "今天");
-        assert_eq!(texts(&e)[0], "天下一家");
-        assert!(e.process_key(&KeyInput::shifted('!')));
-        assert_eq!(e.preedit(), "今天下一家");
-    }
-
-    #[test]
-    fn idiom_after_commit_appends_rest() {
-        let mut e = idiom_engine(false);
-        type_str(&mut e, "mk");
+        assert_eq!(texts(&e), ["台中天下", "中文天下"]);
+        // 已有兩個字：再打碼不收。
+        assert!(e.process_key(&KeyInput::ch('m')));
+        assert_eq!(e.code(), "");
+        // 一個詞超過兩個字：只留前面的字。
+        key(&mut e, Key::Backspace);
+        key(&mut e, Key::Backspace);
+        assert_eq!(e.preedit(), "【成】");
+        type_str(&mut e, "iref");
         key(&mut e, Key::Space);
-        assert_eq!(take(&mut e), "天");
-        // 已送出的字改不了：只列開頭符合的，選了送出剩下的部分。
-        assert_eq!(texts(&e), ["天下一家"]);
-        assert!(e.process_key(&KeyInput::shifted('!')));
-        assert_eq!(take(&mut e), "下一家");
+        assert_eq!(e.preedit(), "【成】台灣");
+        assert_eq!(e.mode_hint(), "找不到含「台灣」的成語");
+        // 找不到時 Enter 不做事；刪掉再打「台」，Enter 送出反白的成語。
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "");
+        key(&mut e, Key::Backspace);
+        type_str(&mut e, "ir");
+        key(&mut e, Key::Space);
+        assert_eq!(texts(&e)[0], "台中天下");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "台中天下");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+    }
+
+    #[test]
+    fn idiom_mode_not_found_and_escape() {
+        let mut e = idiom_engine(true);
+        e.toggle_special(SpecialMode::Idiom);
+        type_str(&mut e, "oan");
+        key(&mut e, Key::Space);
+        assert!(texts(&e).is_empty());
+        assert_eq!(e.mode_hint(), "找不到含「們」的成語");
+        assert!(e.candidates_visible());
+        assert!(e.process_key(&KeyInput::plain(Key::Space)), "沒有成語時 Space 也吃掉");
+        assert_eq!(take(&mut e), "");
+        // 打碼途中數字鍵是選字。
+        type_str(&mut e, "su");
+        assert_eq!(texts(&e)[0], "已");
+        // 標點不頂字、Enter 不送出字母。
+        assert!(e.process_key(&KeyInput::ch(';')));
+        assert!(key(&mut e, Key::Enter));
+        assert_eq!(e.code(), "su");
+        assert_eq!(take(&mut e), "");
+        // Esc：先清碼、再清關鍵字、再離開。
+        key(&mut e, Key::Escape);
+        assert_eq!(e.preedit(), "【成】們");
+        key(&mut e, Key::Escape);
+        assert_eq!(e.preedit(), "【成】");
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
+        key(&mut e, Key::Escape);
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert!(!e.is_composing());
+        assert_eq!(take(&mut e), "");
     }
 
     #[test]
     fn idiom_with_comma_matches_across_it() {
-        let mut e = idiom_engine(true);
-        e.set_options(Options { association: false, ..e.options() });
-        type_str(&mut e, "mf");
-        key(&mut e, Key::Space);
-        assert_eq!(texts(&e), ["下筆千言", "天下一家", "中文天下", "台中天下"]);
+        let e = idiom_engine(true);
         assert!(idiom::find(&e.dict, "穴焉", true).iter().any(|f| f.text == "不入虎穴，焉得虎子"));
     }
 
     #[test]
-    fn idiom_not_in_password_fields() {
+    fn idiom_mode_not_in_password_fields_or_english() {
         let mut e = idiom_engine(true);
         e.set_private(true);
+        assert!(!e.toggle_special(SpecialMode::Idiom));
+        e.set_private(false);
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert!(!e.toggle_special(SpecialMode::Idiom));
+        e.set_mode(Mode::default());
+        assert!(e.toggle_special(SpecialMode::Idiom));
+        // 切到英文：離開模式，關鍵字丟掉。
         type_str(&mut e, "mk");
         key(&mut e, Key::Space);
-        assert!(!texts(&e).contains(&"天下一家"));
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(take(&mut e), "");
+        assert!(!e.is_composing());
     }
 
     #[test]
-    fn double_comma_toggles_idiom_in_preedit() {
-        let mut e = m2();
+    fn idiom_mode_flush_and_reset_drop_keys() {
+        let mut e = idiom_engine(true);
+        e.toggle_special(SpecialMode::Idiom);
+        type_str(&mut e, "mk");
+        key(&mut e, Key::Space);
+        e.flush();
+        assert_eq!(take(&mut e), "");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(e.take_mode_event(), Some(ModeEvent { mode: SpecialMode::Idiom, entered: true }));
+        e.toggle_special(SpecialMode::Idiom);
+        e.reset();
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        // 關掉功能也離開。
+        e.toggle_special(SpecialMode::Idiom);
+        e.set_options(Options { idiom: false, ..e.options() });
+        assert_eq!(e.special_mode(), SpecialMode::None);
+    }
+
+    #[test]
+    fn double_comma_enters_idiom_mode() {
+        let mut e = idiom_engine(true);
         e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
@@ -2194,23 +2651,21 @@ mod tests {
         assert_eq!(e.preedit(), "天，");
         now.set(now.get() + 200);
         assert!(e.process_key(&KeyInput::ch(',')));
-        assert_eq!(e.preedit(), "天");
-        assert!(e.options().idiom);
-        assert_eq!(e.take_idiom_toggle(), Some(true));
-        assert_eq!(e.take_idiom_toggle(), None);
-        // 再連按兩下關掉。
-        e.process_key(&KeyInput::ch(','));
-        e.process_key(&KeyInput::ch(','));
-        assert!(!e.options().idiom);
-        assert_eq!(e.take_idiom_toggle(), Some(false));
-        assert_eq!(e.preedit(), "天");
-        key(&mut e, Key::Enter);
+        // 「，」拿掉，組字區的「天」送出，進入模式。
         assert_eq!(take(&mut e), "天");
+        assert_eq!(e.preedit(), "【成】");
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
+        assert!(e.options().idiom, "設定不變");
+        // 模式中再連按兩下離開。
+        double_tap(&mut e, &now, ',');
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert!(!e.is_composing());
+        assert_eq!(take(&mut e), "");
     }
 
     #[test]
     fn slow_commas_type_two_commas() {
-        let mut e = m2();
+        let mut e = idiom_engine(true);
         e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
@@ -2220,29 +2675,46 @@ mod tests {
         now.set(now.get() + COMMA_TOGGLE_MS + 1);
         e.process_key(&KeyInput::ch(','));
         assert_eq!(e.preedit(), "天，，");
-        assert!(!e.options().idiom);
-        assert_eq!(e.take_idiom_toggle(), None);
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(e.take_mode_event(), None);
     }
 
     #[test]
     fn double_comma_when_idle_outputs_nothing() {
-        let mut e = m2();
+        let mut e = idiom_engine(true);
         e.set_mode(Mode { chinese: true, full_width: true });
-        let (clock, _now) = fake_clock();
+        let (clock, now) = fake_clock();
         e.set_clock(clock);
         assert!(e.process_key(&KeyInput::ch(',')));
         // 組字區空的時候「，」先留在組字區等第二下。
         assert_eq!(e.preedit(), "，");
         assert_eq!(take(&mut e), "");
+        now.set(now.get() + 100);
         assert!(e.process_key(&KeyInput::ch(',')));
-        assert!(!e.is_composing());
         assert_eq!(take(&mut e), "");
-        assert!(e.options().idiom);
+        assert_eq!(e.preedit(), "【成】");
+    }
+
+    #[test]
+    fn double_comma_does_nothing_when_idiom_off() {
+        let mut e = m2();
+        e.set_mode(Mode { chinese: true, full_width: true });
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "，", "功能關著：不等第二下");
+        now.set(now.get() + 100);
+        e.process_key(&KeyInput::ch(','));
+        assert_eq!(take(&mut e), "，");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        // 半形時逗號照常放行。
+        e.set_mode(Mode::default());
+        assert!(!e.process_key(&KeyInput::ch(',')));
     }
 
     #[test]
     fn held_comma_goes_out_before_next_key() {
-        let mut e = m2();
+        let mut e = idiom_engine(true);
         e.set_mode(Mode { chinese: true, full_width: true });
         let (clock, now) = fake_clock();
         e.set_clock(clock);
@@ -2268,27 +2740,240 @@ mod tests {
 
     #[test]
     fn double_comma_without_preedit() {
-        let mut e = engine();
+        let mut e = idiom_engine(false);
         e.set_mode(Mode { chinese: true, full_width: true });
-        let (clock, _now) = fake_clock();
+        let (clock, now) = fake_clock();
         e.set_clock(clock);
         type_str(&mut e, "mk");
         // 頂字：「天」送出，「，」留著等第二下。
         e.process_key(&KeyInput::ch(','));
         assert_eq!(take(&mut e), "天");
+        now.set(now.get() + 100);
         e.process_key(&KeyInput::ch(','));
         assert_eq!(take(&mut e), "");
-        assert!(!e.is_composing());
-        assert!(e.options().idiom);
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
     }
 
     #[test]
     fn english_mode_commas_pass_through() {
-        let mut e = m2();
+        let mut e = idiom_engine(true);
         e.set_mode(Mode { chinese: false, full_width: false });
         assert!(!e.process_key(&KeyInput::ch(',')));
         assert!(!e.process_key(&KeyInput::ch(',')));
-        assert!(!e.options().idiom);
+        assert_eq!(e.special_mode(), SpecialMode::None);
+    }
+
+    // ---- 格式轉換模式 ----
+
+    fn convert_engine(preedit: bool) -> (Engine, std::rc::Rc<std::cell::Cell<u64>>) {
+        let mut e = Engine::new(Arc::new(idiom_dict()));
+        e.set_options(Options { preedit, convert: true, idiom: true, ..Options::default() });
+        let (clock, now) = fake_clock();
+        // 2026-12-10 14:30:05（UTC+8）。
+        now.set(1_796_884_205_000);
+        e.set_clock(clock);
+        e.set_utc_offset(480);
+        (e, now)
+    }
+
+    fn type_conv(e: &mut Engine, s: &str) {
+        for c in s.chars() {
+            let k = if c.is_ascii_uppercase() || "!@#$%^&*()_+:\"<>?{}|~".contains(c) {
+                KeyInput::shifted(c)
+            } else {
+                KeyInput::ch(c)
+            };
+            assert!(e.process_key(&k), "{c}");
+        }
+    }
+
+    #[test]
+    fn convert_off_by_default() {
+        let mut e = m2();
+        assert!(!e.options().convert);
+        assert!(!e.toggle_special(SpecialMode::Convert));
+        // 半形句點照常放行。
+        assert!(!e.process_key(&KeyInput::ch('.')));
+    }
+
+    #[test]
+    fn double_period_enters_convert_mode() {
+        let (mut e, now) = convert_engine(true);
+        type_str(&mut e, "hqi");
+        key(&mut e, Key::Space);
+        close_assoc(&mut e);
+        // 半形：第一下「.」先放進組字區等第二下。
+        assert!(e.process_key(&KeyInput::ch('.')));
+        assert_eq!(e.preedit(), "我.");
+        now.set(now.get() + 100);
+        assert!(e.process_key(&KeyInput::ch('.')));
+        assert_eq!(take(&mut e), "我");
+        assert_eq!(e.special_mode(), SpecialMode::Convert);
+        assert_eq!(e.take_mode_event(), Some(ModeEvent { mode: SpecialMode::Convert, entered: true }));
+        assert_eq!(e.preedit(), "【數】");
+        assert_eq!(e.mode_header().as_deref(), Some("格式轉換　Esc 離開"));
+        assert_eq!(e.mode_hint(), "打數字、日期、時間或算式；t＝今天、n＝現在");
+        assert!(e.candidates_visible());
+        assert!(e.candidates().is_empty());
+        // 空的時候 Space／Enter 不做事（但吃掉）。
+        assert!(key(&mut e, Key::Space));
+        assert!(key(&mut e, Key::Enter));
+        assert_eq!(take(&mut e), "");
+        // 模式中再連按兩下離開。
+        double_tap(&mut e, &now, '.');
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(take(&mut e), "");
+        // 句點慢慢打兩下：兩個句點。
+        e.process_key(&KeyInput::ch('.'));
+        now.set(now.get() + COMMA_TOGGLE_MS + 1);
+        assert!(e.tick());
+        assert_eq!(take(&mut e), ".");
+    }
+
+    #[test]
+    fn convert_number_and_raw_last() {
+        let (mut e, _) = convert_engine(true);
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "1234567");
+        assert_eq!(e.preedit(), "【數】1234567");
+        assert_eq!(e.preedit_caret(), 10);
+        assert_eq!(e.preedit_attrs(), [vec![ATTR_TARGET; 3], vec![ATTR_INPUT; 7]].concat());
+        let t = texts(&e);
+        assert_eq!(t[0], "1,234,567");
+        assert_eq!(t[1], "123萬4,567");
+        assert_eq!(*t.last().unwrap(), "1234567");
+        assert_eq!(e.candidate_comment(0), "數字");
+        assert_eq!(e.candidate_comment(t.len() - 1), "原樣");
+        // 方向鍵移動、Space 送出並離開。
+        key(&mut e, Key::Down);
+        assert_eq!(e.highlight(), 1);
+        e.process_key(&KeyInput { key: Key::Tab, shift: false, ctrl: false, alt: false });
+        assert_eq!(e.highlight(), 2);
+        e.process_key(&KeyInput { key: Key::Tab, shift: true, ctrl: false, alt: false });
+        assert_eq!(e.highlight(), 1);
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "123萬4,567");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert!(!e.is_composing());
+        // 原樣（最後一個）：End 再 Enter。
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "1234567");
+        key(&mut e, Key::End);
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "1234567");
+    }
+
+    #[test]
+    fn convert_date_time_calc() {
+        let (mut e, _) = convert_engine(false);
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "20261210");
+        assert_eq!(texts(&e)[0], "民國115年12月10日");
+        assert_eq!(e.candidate_comment(0), "日期");
+        key(&mut e, Key::Enter);
+        assert_eq!(take(&mut e), "民國115年12月10日");
+        // 西元在前。
+        e.set_options(Options { convert_roc_first: false, ..e.options() });
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "t");
+        assert_eq!(texts(&e)[0], "2026年12月10日");
+        key(&mut e, Key::Escape);
+        type_conv(&mut e, "t+2d");
+        assert_eq!(texts(&e)[0], "2026年12月12日");
+        key(&mut e, Key::Escape);
+        type_conv(&mut e, "n");
+        assert_eq!(texts(&e)[0], "14:30");
+        key(&mut e, Key::Escape);
+        type_conv(&mut e, "3*4+5");
+        assert_eq!(texts(&e)[0], "17");
+        assert_eq!(e.candidate_comment(0), "計算");
+        // 算不出來：只有原樣，提示「無法計算」。
+        key(&mut e, Key::Escape);
+        type_conv(&mut e, "1/0");
+        assert!(texts(&e).iter().all(|t| !t.contains('=')));
+        type_conv(&mut e, "+(");
+        assert_eq!(texts(&e), ["1/0+("]);
+        assert_eq!(e.candidate_comment(0), "原樣（無法計算）");
+        // Backspace 刪最後一個字元。
+        key(&mut e, Key::Backspace);
+        key(&mut e, Key::Backspace);
+        key(&mut e, Key::Backspace);
+        key(&mut e, Key::Backspace);
+        assert_eq!(e.preedit(), "【數】1");
+        // Esc：清空，再 Esc 離開。
+        key(&mut e, Key::Escape);
+        assert_eq!(e.preedit(), "【數】");
+        key(&mut e, Key::Escape);
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(take(&mut e), "");
+    }
+
+    #[test]
+    fn convert_mode_takes_letters_and_symbols_half_width() {
+        let (mut e, _) = convert_engine(true);
+        e.set_mode(Mode { chinese: true, full_width: true });
+        e.toggle_special(SpecialMode::Convert);
+        // 全形模式下也是半形；字母、符號都收（不打倉頡）。
+        type_conv(&mut e, "30ping");
+        assert_eq!(e.preedit(), "【數】30ping");
+        assert_eq!(e.code(), "");
+        assert_eq!(texts(&e)[0], "99.17 平方公尺");
+        key(&mut e, Key::Escape);
+        type_conv(&mut e, "(2+3)*4");
+        assert_eq!(texts(&e)[0], "20");
+        // Ctrl 組合鍵放行。
+        let ctrl_c = KeyInput { key: Key::Char('c'), shift: false, ctrl: true, alt: false };
+        assert!(!e.test_key(&ctrl_c));
+        // test_key 和 process_key 一致：模式中可列印字元都吃。
+        assert!(e.test_key(&KeyInput::ch('a')));
+        assert!(e.test_key(&KeyInput::plain(Key::Other)));
+    }
+
+    #[test]
+    fn convert_mode_switch_to_english_commits_raw() {
+        let (mut e, _) = convert_engine(true);
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "1430");
+        e.set_mode(Mode { chinese: false, full_width: false });
+        assert_eq!(take(&mut e), "1430");
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(e.take_mode_event(), Some(ModeEvent { mode: SpecialMode::Convert, entered: false }));
+    }
+
+    #[test]
+    fn convert_mode_period_and_comma_inside() {
+        let (mut e, now) = convert_engine(true);
+        e.toggle_special(SpecialMode::Convert);
+        // 小數點、千分位逗號照常輸入（沒有連按）。
+        type_conv(&mut e, "1,234.5");
+        assert_eq!(e.preedit(), "【數】1,234.5");
+        // 連按兩下逗號：換到成語快打。
+        double_tap(&mut e, &now, ',');
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
+        assert_eq!(take(&mut e), "");
+        // 成語快打中連按兩下句點：換到格式轉換。
+        double_tap(&mut e, &now, '.');
+        assert_eq!(e.special_mode(), SpecialMode::Convert);
+        assert_eq!(e.preedit(), "【數】");
+        // 句點連按兩下：拿掉第一下，離開。
+        type_conv(&mut e, "12");
+        double_tap(&mut e, &now, '.');
+        assert_eq!(e.special_mode(), SpecialMode::None);
+        assert_eq!(take(&mut e), "");
+    }
+
+    #[test]
+    fn convert_mode_simplified_output() {
+        let mut e = t2s_engine(true, &[('s', "國", "国")]);
+        e.set_options(Options { convert: true, ..e.options() });
+        let (clock, now) = fake_clock();
+        now.set(1_796_884_205_000);
+        e.set_clock(clock);
+        e.toggle_special(SpecialMode::Convert);
+        type_conv(&mut e, "20261210");
+        assert_eq!(e.candidate_text(0).as_deref(), Some("民国115年12月10日"));
+        key(&mut e, Key::Space);
+        assert_eq!(take(&mut e), "民国115年12月10日");
     }
 
     // ---- M1 打法 ----
@@ -2664,11 +3349,10 @@ mod tests {
         e.set_mode(Mode { chinese: true, full_width: true });
         type_str(&mut e, "hqi");
         assert!(e.process_key(&KeyInput::ch(',')));
-        // 「，」等看看有沒有第二下逗號（成語快打開關），下一個鍵時送出。
-        assert_eq!(take(&mut e), "我");
-        assert_eq!(e.preedit(), "，");
+        // 成語快打沒開：「，」不等第二下，直接送出。
+        assert_eq!(take(&mut e), "我，");
         assert!(e.process_key(&KeyInput::ch('.')));
-        assert_eq!(take(&mut e), "，。");
+        assert_eq!(take(&mut e), "。");
         // 沒有候選時標點被吃掉、不輸出。
         type_str(&mut e, "zz");
         assert!(e.process_key(&KeyInput::ch(',')));
@@ -2684,15 +3368,10 @@ mod tests {
             assert!(e.process_key(&KeyInput::ch(c)));
             assert_eq!(take(&mut e), out);
         }
-        // 逗號：「，」先等第二下，時間到才送出。
-        let (clock, now) = fake_clock();
-        e.set_clock(clock);
+        // 逗號：成語快打沒開時直接送出（開著時先等第二下，見 half_width_comma_and_idiom_mode）。
         assert!(e.process_key(&KeyInput::ch(',')));
-        assert_eq!(take(&mut e), "");
-        assert!(e.comma_pending());
-        now.set(now.get() + COMMA_TOGGLE_MS + 1);
-        assert!(e.tick());
         assert_eq!(take(&mut e), "，");
+        assert!(!e.comma_pending());
         assert!(!e.is_composing());
         // 半形模式：數字、大寫、空白放行。
         e.set_mode(Mode { chinese: true, full_width: false });
@@ -2733,17 +3412,17 @@ mod tests {
     }
 
     #[test]
-    fn half_width_comma_and_idiom_toggle() {
+    fn half_width_comma_and_idiom_mode() {
         let (clock, now) = fake_clock();
-        let mut e = m2();
+        let mut e = idiom_engine(true);
         e.set_clock(clock);
-        // 半形逗號一樣先等第二下，時間到送出「,」。
+        // 成語快打開著時，半形逗號一樣先等第二下，時間到送出「,」。
         assert!(e.process_key(&KeyInput::ch(',')));
         assert!(e.comma_pending());
         now.set(now.get() + COMMA_TOGGLE_MS + 1);
         assert!(e.tick());
         assert_eq!(take(&mut e), ",");
-        // 連按兩下逗號照樣切換成語快打。
+        // 連按兩下逗號進入成語快打。
         type_str(&mut e, "mk");
         key(&mut e, Key::Space);
         close_assoc(&mut e);
@@ -2751,17 +3430,19 @@ mod tests {
         assert_eq!(e.preedit(), "天,");
         now.set(now.get() + 200);
         e.process_key(&KeyInput::ch(','));
-        assert_eq!(e.preedit(), "天");
-        assert_eq!(e.take_idiom_toggle(), Some(true));
+        assert_eq!(take(&mut e), "天");
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
         // 頂字的逗號也算第一下。
-        let mut e = engine();
-        e.set_clock(fake_clock().0);
+        let mut e = idiom_engine(false);
+        let (clock, now) = fake_clock();
+        e.set_clock(clock);
         type_str(&mut e, "mk");
         e.process_key(&KeyInput::ch(','));
         assert_eq!(take(&mut e), "天");
+        now.set(now.get() + 100);
         e.process_key(&KeyInput::ch(','));
         assert_eq!(take(&mut e), "");
-        assert!(e.options().idiom);
+        assert_eq!(e.special_mode(), SpecialMode::Idiom);
     }
 
     #[test]

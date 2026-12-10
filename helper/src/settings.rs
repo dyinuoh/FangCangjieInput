@@ -25,12 +25,18 @@ pub const WORD_RULE: (&str, u32) = ("WordRule", 1);
 pub const TABLES: (&str, u32) = ("Tables", 1);
 /// 1 = 簡易（速成）。
 pub const QUICK: (&str, u32) = ("Quick", 0);
-/// 成語快打（輸入法裡連按兩下逗號鍵也會切換這個值）。
+/// 成語快打功能（開著時，打字中連按兩下逗號鍵進出成語快打模式）。
 pub const IDIOM: (&str, u32) = ("Idiom", 0);
 /// 成語快打只用一個字比對時只找成語開頭（預設比對任何位置）。
 pub const IDIOM_PREFIX_ONLY: (&str, u32) = ("IdiomPrefixOnly", 0);
 /// 打繁出簡（輸入法工作列「中／英」右鍵選單也會切換這個值）。
 pub const SIMPLIFIED: (&str, u32) = ("Simplified", 0);
+/// 格式轉換功能（開著時，打字中連按兩下句點鍵進出格式轉換模式）。
+pub const CONVERT: (&str, u32) = ("Convert", 0);
+/// 格式轉換列出的類別（位元：1 數字、2 日期、4 時間、8 計算、16 電話、32 進位制、64 單位換算）。
+pub const CONVERT_KINDS: (&str, u32) = ("ConvertKinds", 127);
+/// 格式轉換的日期民國年排在西元前面。
+pub const CONVERT_ROC_FIRST: (&str, u32) = ("ConvertRocFirst", 1);
 /// 打繁出簡時台灣用詞也換成大陸用詞。
 pub const SIMPLIFIED_TW_PHRASES: (&str, u32) = ("SimplifiedTwPhrases", 1);
 /// 打繁出簡時候選提示標出繁體原字。

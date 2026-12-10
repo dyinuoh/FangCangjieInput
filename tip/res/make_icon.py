@@ -9,6 +9,8 @@
 - mode_zh_light.ico／mode_zh_dark.ico：透明底「中」，給淺色／深色工作列。
 - mode_en_light.ico／mode_en_dark.ico：透明底「英」。
 - mode_zhs_light.ico／mode_zhs_dark.ico：透明底「简」（打繁出簡開著時）。
+- mode_num_light.ico／mode_num_dark.ico：透明底「數」（格式轉換模式）。
+- mode_idiom_light.ico／mode_idiom_dark.ico：透明底「成」（成語快打模式）。
 
 用法：uv run tip/res/make_icon.py [字型檔] [--only 檔名開頭]
 例如 --only mode_zhs 只產生「简」的兩個圖示。
@@ -62,3 +64,7 @@ save("mode_en_light.ico", glyph="英", fg=DARK, glyph_ratio=0.9)
 save("mode_en_dark.ico", glyph="英", fg=WHITE, glyph_ratio=0.9)
 save("mode_zhs_light.ico", glyph="简", fg=DARK, glyph_ratio=0.9)
 save("mode_zhs_dark.ico", glyph="简", fg=WHITE, glyph_ratio=0.9)
+save("mode_num_light.ico", glyph="數", fg=DARK, glyph_ratio=0.9)
+save("mode_num_dark.ico", glyph="數", fg=WHITE, glyph_ratio=0.9)
+save("mode_idiom_light.ico", glyph="成", fg=DARK, glyph_ratio=0.9)
+save("mode_idiom_dark.ico", glyph="成", fg=WHITE, glyph_ratio=0.9)

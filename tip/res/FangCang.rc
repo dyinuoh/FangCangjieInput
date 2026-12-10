@@ -13,6 +13,10 @@ IDI_MODE_EN_LIGHT ICON "mode_en_light.ico"
 IDI_MODE_EN_DARK ICON "mode_en_dark.ico"
 IDI_MODE_ZHS_LIGHT ICON "mode_zhs_light.ico"
 IDI_MODE_ZHS_DARK ICON "mode_zhs_dark.ico"
+IDI_MODE_NUM_LIGHT ICON "mode_num_light.ico"
+IDI_MODE_NUM_DARK ICON "mode_num_dark.ico"
+IDI_MODE_IDIOM_LIGHT ICON "mode_idiom_light.ico"
+IDI_MODE_IDIOM_DARK ICON "mode_idiom_dark.ico"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION FC_VERSION_COMMA

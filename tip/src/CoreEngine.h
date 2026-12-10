@@ -27,10 +27,16 @@ struct CandidateSnapshot {
     // 符號表：分頁名稱（只有一個時是標題，例如「搜尋」）與目前分頁；不是符號表時為空。
     std::vector<std::wstring> symbolTabs;
     UINT symbolTab = 0;
+    // 格式轉換、成語快打模式的標題（例如「格式轉換　Esc 離開」）；有值時沒有候選也要顯示視窗，
+    // highlightComment 放提示文字。
+    std::wstring title;
 
     bool isSymbols() const { return !symbolTabs.empty(); }
 
+    // 沒有候選（模式中仍可能有標題要顯示，見 shouldShow）。
     bool empty() const { return items.empty(); }
+    // 候選視窗該不該顯示。
+    bool shouldShow() const { return !items.empty() || !title.empty(); }
     UINT pageCount() const {
         return pageSize ? static_cast<UINT>((items.size() + pageSize - 1) / pageSize) : 1;
     }
@@ -59,19 +65,21 @@ public:
     void Reset() noexcept;
     // 組字區已選好的字放進待送出文字（丟掉打到一半的碼），其餘清掉。
     void Flush() noexcept;
-    // 目前的候選是聯想詞（成語快打的成語也在裡面）。
+    // 目前的候選是聯想詞。
     bool IsAssociation() const noexcept;
-    // 有「，」在等第二下逗號（連按兩下切換成語快打）：約 0.5 秒後要呼叫 Tick。
+    // 有「，」（「。」）在等第二下（連按兩下進入成語快打或格式轉換）：約 0.5 秒後要呼叫 Tick。
     bool CommaPending() const noexcept;
     // 時間到了，送出還在等的「，」；組字區或送出文字有變時回傳 true。
     bool Tick() noexcept;
-    // 連按兩下逗號切換了成語快打：1 = 開、0 = 關、-1 = 沒有切換。
-    int TakeIdiomToggle() noexcept;
+    // 成語快打、格式轉換的功能開著（可以進入模式）。
     bool IdiomEnabled() const noexcept;
-    // 開關成語快打並存回使用者選項。
-    void SetIdiom(bool on) noexcept;
-    // 只存回使用者選項（引擎已經切換過時用）。
-    static void SaveIdiomOption(bool on) noexcept;
+    bool ConvertEnabled() const noexcept;
+    // 目前的特殊模式（FC_SPECIAL_*）。
+    uint32_t SpecialMode() const noexcept;
+    // 進入或離開模式（右鍵選單）；狀態有變時回傳 true。
+    bool ToggleSpecial(uint32_t mode) noexcept;
+    // 取走進出模式的事件（fc_engine_take_mode_event）：0 = 沒有。
+    uint32_t TakeModeEvent() noexcept;
     // 打繁出簡（組字區、候選與送出的字轉成簡體）。
     bool SimplifiedEnabled() const noexcept;
     // 開關打繁出簡並存回使用者選項。
@@ -112,6 +120,9 @@ private:
     FcEngine* engine_;
     uint64_t userGeneration_ = 0;
 };
+
+// 本地時間與 UTC 的差（分鐘，台灣為 480）。
+int32_t LocalUtcOffsetMinutes() noexcept;
 
 // 讀一個使用者選項（HKCU\Software\FangCang 或 FANGCANG_OPTIONS_KEY 下的 DWORD），沒有設定時回傳 def。
 DWORD ReadUserOption(const wchar_t* name, DWORD def) noexcept;

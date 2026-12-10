@@ -323,13 +323,16 @@ void CandidateWindow::Layout() {
     }
 
     // 符號表：候選上方一列分頁名稱（‹ 前一個　目前　下一個 ›），或一個標題。
+    // 格式轉換、成語快打模式：模式的標題。
     float headerW = 0;
     float y = kPadding * s;
-    if (snap_.isSymbols()) {
+    if (snap_.isSymbols() || !snap_.title.empty()) {
         const auto& tabs = snap_.symbolTabs;
         const UINT cur = snap_.symbolTab;
         std::vector<std::pair<std::wstring, bool>> parts;
-        if (tabs.size() == 1) {
+        if (!snap_.isSymbols()) {
+            parts.push_back({snap_.title, true});
+        } else if (tabs.size() == 1) {
             parts.push_back({tabs[0], true});
         } else {
             const size_t n = tabs.size();
@@ -368,7 +371,9 @@ void CandidateWindow::Layout() {
         x = it.box.right + kItemGap * s;
     }
     float width = std::max({x - kItemGap * s + kPadding * s, kMinWidth * s, headerW});
-    float height = y + itemH;
+    // 模式中沒有候選時只有標題與提示，不留候選那一列。
+    float height = items_.empty() ? y - kFooterGap * s : y + itemH;
+    footerLineVisible_ = !items_.empty();
     headerLine_.right = width - kPadding * s;
 
     const UINT pages = snap_.pageCount();
@@ -381,7 +386,7 @@ void CandidateWindow::Layout() {
         measure(footerFormat_.Get(), pageText_, &pw, &ph);
         const float lineY = height + kFooterGap * s;
         footerLine_ = D2D1::RectF(kPadding * s, lineY, 0, lineY);
-        const float textY = lineY + kFooterGap * s;
+        const float textY = footerLineVisible_ ? lineY + kFooterGap * s : height + kFooterGap * s;
         width = std::max(width, kPadding * s + kItemPadH * s + cw + 16 * s + pw + kItemPadH * s + kPadding * s);
         commentPos_ = D2D1::Point2F(kPadding * s + kItemPadH * s, textY);
         pagePos_ = D2D1::Point2F(width - kPadding * s - kItemPadH * s - pw, textY);
@@ -427,9 +432,11 @@ void CandidateWindow::Paint() {
         drawText(snap_.items[it.index], textFormat_.Get(), it.text, hl ? theme_.highlightText : theme_.text);
     }
     if (hasFooter_) {
-        brush_->SetColor(theme_.border);
-        target_->DrawLine(D2D1::Point2F(footerLine_.left, footerLine_.top),
-                          D2D1::Point2F(footerLine_.right, footerLine_.top), brush_.Get(), std::max(1.0f, s));
+        if (footerLineVisible_) {
+            brush_->SetColor(theme_.border);
+            target_->DrawLine(D2D1::Point2F(footerLine_.left, footerLine_.top),
+                              D2D1::Point2F(footerLine_.right, footerLine_.top), brush_.Get(), std::max(1.0f, s));
+        }
         drawText(snap_.highlightComment, footerFormat_.Get(), commentPos_, theme_.secondaryText);
         drawText(pageText_, footerFormat_.Get(), pagePos_, theme_.secondaryText);
     }
@@ -483,7 +490,7 @@ void CandidateWindow::ShowNotice(const std::wstring& text, const RECT& textRect,
 void CandidateWindow::DismissNotice() {
     if (!hwnd_ || snap_.notice.empty()) return;
     KillTimer(hwnd_, kNoticeTimer);
-    if (saved_.empty()) {
+    if (!saved_.shouldShow()) {
         Hide();
         return;
     }
@@ -543,6 +550,8 @@ bool CandidateWindow::IsVisible() const { return hwnd_ && IsWindowVisible(hwnd_)
 
 std::wstring CandidateWindow::AccessibleName() const {
     if (!snap_.notice.empty()) return snap_.notice;
+    if (snap_.empty() && !snap_.title.empty())
+        return snap_.highlightComment.empty() ? snap_.title : snap_.title + L"，" + snap_.highlightComment;
     if (snap_.empty() || snap_.highlight >= snap_.items.size()) return L"候選字";
     std::wstring name = snap_.items[snap_.highlight];
     name += L"，第 " + std::to_wstring(snap_.highlight + 1) + L" 個，共 " +
@@ -551,6 +560,9 @@ std::wstring CandidateWindow::AccessibleName() const {
         // 符號表：符號名稱，以及目前的分頁（或標題）。
         if (!snap_.highlightComment.empty()) name += L"，" + snap_.highlightComment;
         name += L"，" + snap_.symbolTabs[snap_.symbolTab];
+    } else if (!snap_.title.empty()) {
+        // 模式中：類別（「日期」）或「成語」。
+        if (!snap_.highlightComment.empty()) name += L"，" + snap_.highlightComment;
     } else if (!snap_.highlightComment.empty()) {
         name += L"，字根 " + snap_.highlightComment;
     }

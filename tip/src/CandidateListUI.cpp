@@ -33,7 +33,7 @@ ComPtr<ITfUIElementMgr> CandidateListUI::UIElementMgr() const {
 
 void CandidateListUI::Update(const CandidateSnapshot& snap, ITfContext* ctx, const RECT* textRect,
                              HWND ownerWnd) {
-    if (snap.empty()) {
+    if (!snap.shouldShow()) {
         End();
         return;
     }
@@ -133,7 +133,7 @@ STDMETHODIMP CandidateListUI::Show(BOOL bShow) {
     drawSelf_ = bShow != FALSE;
     if (!drawSelf_) {
         window_.Hide();
-    } else if (!snap_.empty()) {
+    } else if (snap_.shouldShow()) {
         window_.Show(snap_, lastRect_, lastOwnerWnd_);
     }
     return S_OK;

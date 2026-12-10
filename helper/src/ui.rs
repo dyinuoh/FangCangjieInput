@@ -69,6 +69,11 @@ const ID_SIMPLIFIED_TRAD: i32 = 121;
 const ID_TOGGLE_LABEL: i32 = 122;
 const ID_TOGGLE: i32 = 123;
 const ID_CTRL_PUNCT: i32 = 124;
+const ID_CONVERT: i32 = 125;
+const ID_CONVERT_ROC: i32 = 126;
+/// 格式轉換的類別勾選框：ID_CONVERT_KIND + i 對應 CONVERT_KIND_NAMES[i]（位元 1 << i）。
+const ID_CONVERT_KIND: i32 = 130;
+const CONVERT_KIND_NAMES: [&str; 7] = ["數字", "日期", "時間", "計算", "電話", "進位制", "單位"];
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -269,6 +274,12 @@ impl App {
         check(ID_IDIOM, settings::get(settings::IDIOM) != 0);
         check(ID_IDIOM_PREFIX, settings::get(settings::IDIOM_PREFIX_ONLY) != 0);
         check(ID_SIMPLIFIED, settings::get(settings::SIMPLIFIED) != 0);
+        check(ID_CONVERT, settings::get(settings::CONVERT) != 0);
+        check(ID_CONVERT_ROC, settings::get(settings::CONVERT_ROC_FIRST) != 0);
+        let kinds = settings::get(settings::CONVERT_KINDS);
+        for i in 0..CONVERT_KIND_NAMES.len() {
+            check(ID_CONVERT_KIND + i as i32, kinds & (1 << i) != 0);
+        }
         check(ID_SIMPLIFIED_TW, settings::get(settings::SIMPLIFIED_TW_PHRASES) != 0);
         check(ID_SIMPLIFIED_TRAD, settings::get(settings::SIMPLIFIED_SHOW_TRAD) != 0);
         check(ID_CHARFIRST, settings::get(settings::CHAR_FIRST) != 0);
@@ -376,8 +387,13 @@ fn create_controls(hwnd: HWND) {
     create_child(hwnd, "BUTTON", "輸入選項", group, 0, ID_OPTIONS_GROUP);
     create_child(hwnd, "BUTTON", "組字區（選好的字先留在組字區，按 Enter 才送出）", check, 0, ID_PREEDIT);
     create_child(hwnd, "BUTTON", "選字後顯示聯想詞（Shift＋數字選取）", check, 0, ID_ASSOC);
-    create_child(hwnd, "BUTTON", "成語快打：打一兩個字就列出成語（打字時連按兩下逗號鍵也能開關）", check, 0, ID_IDIOM);
+    create_child(hwnd, "BUTTON", "成語快打：打字時連按兩下逗號鍵進入（或離開），打一兩個字找成語", check, 0, ID_IDIOM);
     create_child(hwnd, "BUTTON", "成語快打只打一個字時，只找以這個字開頭的成語", check, 0, ID_IDIOM_PREFIX);
+    create_child(hwnd, "BUTTON", "格式轉換：打字時連按兩下句點鍵進入（或離開），打數字、日期、時間或算式列出各種格式", check, 0, ID_CONVERT);
+    for (i, name) in CONVERT_KIND_NAMES.iter().enumerate() {
+        create_child(hwnd, "BUTTON", name, check, 0, ID_CONVERT_KIND + i as i32);
+    }
+    create_child(hwnd, "BUTTON", "日期的民國年排在西元前面", check, 0, ID_CONVERT_ROC);
     create_child(hwnd, "BUTTON", "打繁出簡：用倉頡打繁體，送出簡體字（也可以從工作列「中／英」的右鍵選單開關）", check, 0, ID_SIMPLIFIED);
     create_child(hwnd, "BUTTON", "台灣用詞改為大陸用詞（軟體→软件、滑鼠→鼠标；可能改到一般用詞，例如程序→进程）", check, 0, ID_SIMPLIFIED_TW);
     create_child(hwnd, "BUTTON", "候選字旁標出繁體原字", check, 0, ID_SIMPLIFIED_TRAD);
@@ -515,7 +531,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 11 + (row + l.px(4)) * 5 + l.px(30) + row + l.px(8) + gap;
+    let opt_h = l.px(22) + row * 14 + (row + l.px(4)) * 5 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [
@@ -523,6 +539,9 @@ fn layout(hwnd: HWND) {
         ID_ASSOC,
         ID_IDIOM,
         ID_IDIOM_PREFIX,
+        ID_CONVERT,
+        ID_CONVERT_KIND,
+        ID_CONVERT_ROC,
         ID_SIMPLIFIED,
         ID_SIMPLIFIED_TW,
         ID_SIMPLIFIED_TRAD,
@@ -531,8 +550,21 @@ fn layout(hwnd: HWND) {
         ID_CTRL_PUNCT,
         ID_AUTOSTART,
     ] {
-        let indent = if matches!(id, ID_IDIOM_PREFIX | ID_SIMPLIFIED_TW | ID_SIMPLIFIED_TRAD) { l.px(18) } else { 0 };
-        place(id, inner + indent, y, cw - 2 * inner - indent, row);
+        let indent = if matches!(id, ID_IDIOM_PREFIX | ID_CONVERT_KIND | ID_CONVERT_ROC | ID_SIMPLIFIED_TW | ID_SIMPLIFIED_TRAD) {
+            l.px(18)
+        } else {
+            0
+        };
+        if id == ID_CONVERT_KIND {
+            // 類別排成一列。
+            let n = CONVERT_KIND_NAMES.len() as i32;
+            let each = ((cw - 2 * inner - indent) / n).min(l.px(80));
+            for i in 0..n {
+                place(ID_CONVERT_KIND + i, inner + indent + each * i, y, each, row);
+            }
+        } else {
+            place(id, inner + indent, y, cw - 2 * inner - indent, row);
+        }
         y += row;
     }
     let label_w = l.px(150);
@@ -603,6 +635,13 @@ fn on_option(hwnd: HWND, id: i32) {
         ID_IDIOM => settings::set(settings::IDIOM, checked as u32),
         ID_IDIOM_PREFIX => settings::set(settings::IDIOM_PREFIX_ONLY, checked as u32),
         ID_SIMPLIFIED => settings::set(settings::SIMPLIFIED, checked as u32),
+        ID_CONVERT => settings::set(settings::CONVERT, checked as u32),
+        ID_CONVERT_ROC => settings::set(settings::CONVERT_ROC_FIRST, checked as u32),
+        k if (ID_CONVERT_KIND..ID_CONVERT_KIND + CONVERT_KIND_NAMES.len() as i32).contains(&k) => {
+            let bit = 1u32 << (k - ID_CONVERT_KIND);
+            let kinds = settings::get(settings::CONVERT_KINDS);
+            settings::set(settings::CONVERT_KINDS, if checked { kinds | bit } else { kinds & !bit })
+        }
         ID_SIMPLIFIED_TW => settings::set(settings::SIMPLIFIED_TW_PHRASES, checked as u32),
         ID_SIMPLIFIED_TRAD => settings::set(settings::SIMPLIFIED_SHOW_TRAD, checked as u32),
         ID_CHARFIRST => settings::set(settings::CHAR_FIRST, checked as u32),
@@ -895,7 +934,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 860 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 940 * dpi / 96 };
             0
         }
         WM_COMMAND => {
@@ -906,6 +945,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 | ID_ASSOC
                 | ID_IDIOM
                 | ID_IDIOM_PREFIX
+                | ID_CONVERT
+                | ID_CONVERT_ROC
                 | ID_SIMPLIFIED
                 | ID_SIMPLIFIED_TW
                 | ID_SIMPLIFIED_TRAD
@@ -916,6 +957,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if code == BN_CLICKED =>
                 {
                     on_option(hwnd, id)
+                }
+                k if code == BN_CLICKED
+                    && (ID_CONVERT_KIND..ID_CONVERT_KIND + CONVERT_KIND_NAMES.len() as i32).contains(&k) =>
+                {
+                    on_option(hwnd, k)
                 }
                 ID_RULE | ID_TABLES | ID_QUICK | ID_TOGGLE if code == CBN_SELCHANGE => on_option(hwnd, id),
                 ID_TONE if code == CBN_SELCHANGE => on_tone(hwnd),
@@ -1098,7 +1144,7 @@ pub fn run(args: Args) -> i32 {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             640,
-            960,
+            1040,
             null_mut(),
             null_mut(),
             hinstance(),

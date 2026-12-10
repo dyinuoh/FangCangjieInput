@@ -5,6 +5,7 @@
 //! 透過 [`ffi`] 模組的 C ABI 呼叫它。目前（M1）支援單字查詢、候選選字、
 //! 萬用字元、中英與全半形模式、標點與符號選單。
 
+pub mod convert;
 pub mod derive;
 pub mod engine;
 pub mod fcd;

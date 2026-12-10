@@ -92,8 +92,10 @@ private:
     void InsertFromPanel(const std::wstring& text);
     // 有焦點的文件最上層的 context。
     Microsoft::WRL::ComPtr<ITfContext> FocusedContext() const;
-    // 連按兩下逗號切換了成語快打：存設定、顯示提示、發音。
-    void HandleIdiomToggle();
+    // 進出格式轉換、成語快打模式之後：換圖示、顯示提示、發音。
+    void HandleModeEvent();
+    // 右鍵選單：進入或離開模式（FC_SPECIAL_*）。
+    void ToggleSpecialMode(uint32_t mode);
     // 打繁出簡：右鍵選單切換。
     void ToggleSimplified();
     // 等第二下逗號的計時器：時間到了送出「，」。
