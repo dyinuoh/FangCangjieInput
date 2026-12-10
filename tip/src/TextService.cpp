@@ -89,8 +89,16 @@ HRESULT TextService::CreateInstance(IUnknown* outer, REFIID riid, void** ppv) {
     return hr;
 }
 
+namespace {
+// 等第二下逗號的計時器（執行緒計時器，沒有視窗）：回呼時找回這個執行緒的文字服務。
+thread_local TextService* t_commaTarget = nullptr;
+}  // namespace
+
 TextService::TextService() { DllAddRef(); }
-TextService::~TextService() { DllRelease(); }
+TextService::~TextService() {
+    StopCommaTimer();
+    DllRelease();
+}
 
 // ---- IUnknown ----
 
@@ -194,6 +202,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
 STDMETHODIMP TextService::Deactivate() {
     FC_COM_GUARD_BEGIN
+    StopCommaTimer();
     CommitPending(/*allowAsync=*/false);
     composition_.Reset();
     compositionContext_.Reset();
@@ -351,14 +360,27 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
     if (!engine_ || !pic || !KeyboardOpen() || !TranslateVirtualKey(wParam, &key)) return S_OK;
     const uint32_t modeBefore = ModeToConversion(engine_->Mode());
     const bool hadAssociation = engine_->IsAssociation();
+    const bool hadComma = engine_->CommaPending();
     if (!engine_->ProcessKey(key)) {
-        if (hadAssociation && candidateUi_) candidateUi_->End();
+        // 等第二下逗號的「，」已在 ProcessKey 裡送出：先寫進文件，這個鍵再交給應用程式。
+        if (hadComma) {
+            StopCommaTimer();
+            UpdateDocument(pic, /*allowAsync=*/false);
+        } else if (hadAssociation && candidateUi_) {
+            candidateUi_->End();
+        }
         return S_OK;
     }
     *pfEaten = TRUE;
 
     HRESULT hr = UpdateDocument(pic);
     if (FAILED(hr)) LogF(L"更新組字區失敗 0x%08lX", static_cast<unsigned long>(hr));
+    HandleIdiomToggle();
+    if (engine_->CommaPending()) {
+        StartCommaTimer();
+    } else if (hadComma) {
+        StopCommaTimer();
+    }
     // Shift+空白切換了全半形。
     if (ModeToConversion(engine_->Mode()) != modeBefore) SyncModeToSystem();
     return S_OK;
@@ -510,7 +532,7 @@ void TextService::ToggleFullWidth() {
 }
 
 namespace {
-enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings, kMenuSymbolPanel };
+enum ModeMenu : UINT { kMenuChinese = 1, kMenuFullWidth, kMenuSpeech, kMenuHelper, kMenuSpeechSettings, kMenuSymbolPanel, kMenuIdiom };
 
 const wchar_t* HotkeyLabel(DWORD hotkey) {
     switch (hotkey) {
@@ -531,6 +553,7 @@ std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     items.push_back({kMenuFullWidth, L"全形\tShift+空白", (mode & FC_MODE_FULLWIDTH) != 0, !engine_});
     items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
                      speech_.options().enabled, false});
+    items.push_back({kMenuIdiom, L"成語快打\t連按兩下 ,", engine_ && engine_->IdiomEnabled(), !engine_});
     items.push_back({});
     items.push_back({kMenuSymbolPanel, L"符號面板…", false, !engine_});
     items.push_back({kMenuHelper, L"方倉助手（選項與使用者詞）…", false, false});
@@ -600,7 +623,60 @@ void TextService::RunModeMenuCommand(UINT cmd) {
     case kMenuHelper: Speech::OpenHelper(false); break;
     case kMenuSpeechSettings: Speech::OpenHelper(true); break;
     case kMenuSymbolPanel: OpenSymbolPanel(); break;
+    case kMenuIdiom:
+        if (engine_) {
+            const bool on = !engine_->IdiomEnabled();
+            engine_->SetIdiom(on);
+            speech_.Say(SpeechKind::Mode, on ? L"成語快打開" : L"成語快打關", false);
+        }
+        break;
     default: break;
+    }
+}
+
+// ---- 成語快打 ----
+
+void TextService::HandleIdiomToggle() {
+    if (!engine_) return;
+    const int t = engine_->TakeIdiomToggle();
+    if (t < 0) return;
+    const bool on = t == 1;
+    CoreEngine::SaveIdiomOption(on);
+    if (candidateUi_ && haveCaret_)
+        candidateUi_->window().ShowNotice(on ? L"成語快打：開" : L"成語快打：關", lastCaret_, lastCaretWnd_);
+    speech_.Say(SpeechKind::Mode, on ? L"成語快打開" : L"成語快打關", privateField_);
+}
+
+void TextService::StartCommaTimer() {
+    t_commaTarget = this;
+    // 比引擎的 0.5 秒稍長，確定時間到了。
+    commaTimer_ = SetTimer(nullptr, commaTimer_, 550, &TextService::CommaTimerProc);
+}
+
+void TextService::StopCommaTimer() {
+    if (commaTimer_) KillTimer(nullptr, commaTimer_);
+    commaTimer_ = 0;
+    if (t_commaTarget == this) t_commaTarget = nullptr;
+}
+
+void CALLBACK TextService::CommaTimerProc(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    TextService* ts = t_commaTarget;
+    if (!ts || ts->commaTimer_ != id) return;
+    ts->commaTimer_ = 0;
+    ts->OnCommaTimer();
+}
+
+void TextService::OnCommaTimer() {
+    if (!engine_) return;
+    if (engine_->Tick()) {
+        ComPtr<ITfContext> ctx = compositionContext_ ? compositionContext_ : FocusedContext();
+        if (ctx) {
+            HRESULT hr = UpdateDocument(ctx.Get());
+            if (FAILED(hr)) LogF(L"送出等待中的逗號失敗 0x%08lX", static_cast<unsigned long>(hr));
+        }
+    } else if (engine_->CommaPending()) {
+        StartCommaTimer();
     }
 }
 

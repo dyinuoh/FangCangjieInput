@@ -20,8 +20,9 @@
 //!     從 Unicode、CLDR 與自編分類表產生符號表資料（見 symbols.rs）。
 //! dictc build --cangjie3 data/cangjie3.tsv [--cangjie5 data/cangjie5.tsv] [--extra data/cangjie-extra.tsv]
 //!             [--stem data/cangjie5-stem.tsv] [--words data/words.tsv] [--zhuyin data/zhuyin.tsv]
-//!             [--symbols data/symbols.tsv] -o system.fcd
+//!             [--symbols data/symbols.tsv] [--idioms data/idioms.tsv] -o system.fcd
 //!     --extra：手動補充的單字碼（格式同碼表），同時加入三代與五代碼表；碼表已有同碼同字的就略過。
+//!     --idioms：成語表（tools/idioms/import_idioms.py 產生）；編成成語表與字索引，全為漢字的成語也併入詞表。
 //!     把碼表與詞表編成 system.fcd：單字碼表、簡易碼表、構詞碼表、依兩種構詞規則算出的詞碼表、字詞頻率表、注音表。
 //! dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
 //!     查碼，檢查編譯結果用。
@@ -34,6 +35,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use fangcang_core::fcd::{self, SourceEntry, TableId};
+use fangcang_core::idiom;
 use fangcang_core::derive::{quick_chars, CharCodes};
 use fangcang_core::learn::quick_table;
 use fangcang_core::Dict;
@@ -48,7 +50,7 @@ pub(crate) fn usage() -> String {
      dictc import-rime-stem <cangjie5.stem.dict.yaml> -o <輸出.tsv>\n  \
      dictc import-words --freq phrase.occ -o <words.tsv>\n  \
      dictc import-zhuyin <BPMFBase.txt> [--h1 heterophony1.list] [--h2 …] [--h3 …] [--mappings BPMFMappings.txt --freq phrase.occ] -o <zhuyin.tsv>\n  \
-     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--extra <extra.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] -o <system.fcd>\n  \
+     dictc build --cangjie3 <cangjie3.tsv> [--cangjie5 <cangjie5.tsv>] [--extra <extra.tsv>] [--stem <stem.tsv>] [--words <words.tsv>] [--zhuyin <zhuyin.tsv>] [--symbols <symbols.tsv>] [--idioms <idioms.tsv>] -o <system.fcd>\n  \
      dictc import-symbols --unicode <資料夾> --cldr <資料夾> --categories <categories.txt> [--blocks-zh <blocks-zh.tsv>] -o <symbols.tsv>\n  \
      dictc lookup <system.fcd> <碼> [--table 3|5|w1|w2|w51|w52|q|q5|qw|qw5|s3|s5]
        dictc type <system.fcd> \"<碼> <碼> …\""
@@ -446,12 +448,76 @@ fn read_tsv(path: &str) -> Result<Vec<SourceEntry>> {
     Ok(v)
 }
 
+/// 讀成語表：`成語<Tab>編號<Tab>主條（1／0）`。
+fn read_idioms(path: &str) -> Result<Vec<(String, u32, bool)>> {
+    let mut v = Vec::new();
+    for (i, line) in read_text(path)?.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || format!("{path} 第 {} 行格式錯誤：{line}", i + 1);
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 3 || f[0].is_empty() || !f[0].chars().any(is_han) {
+            return Err(bad());
+        }
+        let num = f[1].parse::<u32>().map_err(|_| bad())?;
+        let main = match f[2] {
+            "1" => true,
+            "0" => false,
+            _ => return Err(bad()),
+        };
+        v.push((f[0].to_string(), num, main));
+    }
+    Ok(v)
+}
+
+/// 成語表與字索引（見 fangcang_core::idiom）。詞頻取自詞表。
+#[allow(clippy::type_complexity)]
+fn idiom_tables(idioms: &[(String, u32, bool)], words: &[(String, u32)]) -> (Vec<(String, u32)>, Vec<(String, u32)>) {
+    let freq: HashMap<&str, u32> = words.iter().map(|(w, n)| (w.as_str(), *n)).collect();
+    let mut table = Vec::new();
+    let mut index = Vec::new();
+    for (text, num, main) in idioms {
+        let f = freq.get(text.as_str()).copied().unwrap_or(0);
+        let value = idiom::pack(f, *main, *num);
+        table.push((text.clone(), value));
+        let mut seen: Vec<char> = Vec::new();
+        for c in idiom::han_chars(text) {
+            if !seen.contains(&c) {
+                seen.push(c);
+                index.push((idiom::char_key(c, text), value));
+            }
+        }
+    }
+    (table, index)
+}
+
 fn build(opts: &HashMap<String, String>) -> Result<()> {
     let out = opts.get("o").ok_or_else(usage)?;
-    let words = match opts.get("words") {
+    let mut words = match opts.get("words") {
         Some(p) => read_words(p)?,
         None => Vec::new(),
     };
+    let idioms = match opts.get("idioms") {
+        Some(p) => read_idioms(p)?,
+        None => Vec::new(),
+    };
+    // 成語的排序值用原本詞表的詞頻；全為漢字的成語併入詞表（沒有詞頻的算 1），
+    // 讓構詞碼打得出、自動挑字認得，也能記住使用者選過哪些成語。
+    let (idiom_table, idiom_index) = idiom_tables(&idioms, &words);
+    if !words.is_empty() {
+        let known: std::collections::HashSet<String> = words.iter().map(|(w, _)| w.clone()).collect();
+        let before = words.len();
+        for (text, _, _) in &idioms {
+            if text.chars().all(is_han) && !known.contains(text) {
+                words.push((text.clone(), 1));
+            }
+        }
+        if words.len() > before {
+            eprintln!("成語併入詞表：{} 個", words.len() - before);
+        }
+    }
     let stems = match opts.get("stem") {
         Some(p) => read_stems(p)?,
         None => Vec::new(),
@@ -513,7 +579,12 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
         None => Vec::new(),
     };
     let zhuyin_len = zhuyin.len();
-    let mut texts = vec![(fcd::LEXICON_ID, lexicon), (fcd::ZHUYIN_ID, zhuyin)];
+    let mut texts = vec![
+        (fcd::LEXICON_ID, lexicon),
+        (fcd::ZHUYIN_ID, zhuyin),
+        (fcd::IDIOM_ID, idiom_table),
+        (fcd::IDIOM_CHAR_ID, idiom_index),
+    ];
     if let Some(p) = opts.get("symbols") {
         texts.extend(symbols::read_tsv(p)?);
     }
@@ -527,6 +598,13 @@ fn build(opts: &HashMap<String, String>) -> Result<()> {
     eprintln!("字詞頻率表：{} 筆", dict.lexicon_len());
     if zhuyin_len > 0 {
         eprintln!("注音表：{} 筆", dict.text_entries(fcd::ZHUYIN_ID).len());
+    }
+    if !idioms.is_empty() {
+        eprintln!(
+            "成語表：{} 筆、字索引 {} 筆",
+            dict.text_entries(fcd::IDIOM_ID).len(),
+            dict.text_entries(fcd::IDIOM_CHAR_ID).len()
+        );
     }
     if opts.contains_key("symbols") {
         use fangcang_core::symbols as sym;

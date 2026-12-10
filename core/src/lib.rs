@@ -8,6 +8,7 @@
 pub mod derive;
 pub mod engine;
 pub mod fcd;
+pub mod idiom;
 pub mod learn;
 pub mod ffi;
 pub mod punct;
