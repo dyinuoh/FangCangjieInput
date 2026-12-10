@@ -112,6 +112,12 @@ private:
     // 模式改變後更新語言列與 conversion compartment。
     void SyncModeToSystem();
     bool KeyboardOpen() const;
+    // 重新讀中英切換鍵的選項。
+    void ReloadToggleKey();
+    // 單按 Caps Lock 放開時：這一下要當成中英切換（大寫鎖定剛被這一下打開）。
+    bool CapsToggleReady() const;
+    // 把這一下 Caps Lock 打開的大寫鎖定關回去（補送一次按鍵）。
+    void RestoreCapsLock();
 
     // 以下只能在 edit session 中呼叫。
     HRESULT StartComposition(TfEditCookie ec, ITfContext* ctx);
@@ -165,6 +171,10 @@ private:
     UINT_PTR commaTimer_ = 0;
     // 單按 Shift（按下到放開之間沒有別的鍵）切換中英。
     bool shiftAlone_ = false;
+    // 中英切換鍵（選項 ToggleKey）：false = 單按 Shift，true = 單按 Caps Lock。
+    bool capsToggle_ = false;
+    // 單按 Caps Lock（沒有按著 Shift／Ctrl／Alt，放開前沒有別的鍵）。
+    bool capsAlone_ = false;
     // 正在把模式寫進 compartment，忽略自己引起的變更通知。
     bool syncingMode_ = false;
 };

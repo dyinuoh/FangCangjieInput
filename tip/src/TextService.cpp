@@ -40,6 +40,21 @@ bool CtrlOrAltDown() {
     return (GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000);
 }
 
+bool CapsLockOn() { return (GetKeyState(VK_CAPITAL) & 0x0001) != 0; }
+
+// 系統設定「關閉 Caps Lock：按 Shift 鍵」（HKCU\Keyboard Layout 的 Attributes 含 KLF_SHIFTLOCK）：
+// 這時再按一次 Caps Lock 關不掉大寫鎖定，要補送 Shift。
+bool ShiftTurnsOffCapsLock() {
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Keyboard Layout", L"Attributes", RRF_RT_REG_DWORD, nullptr, &v,
+                     &size) != ERROR_SUCCESS)
+        return false;
+    return (v & KLF_SHIFTLOCK) != 0;
+}
+
+// 補送的按鍵帶這個標記（dwExtraInfo），方便除錯時辨認。
+constexpr ULONG_PTR kFangCangInjected = 0x46434150;  // 'FCAP'
+
 // {1713DD5A-68E7-4A5B-9AF6-592A595C778D}（InputScope.h 的 GUID_PROP_INPUTSCOPE）。
 constexpr GUID kPropInputScope = {0x1713dd5a, 0x68e7, 0x4a5b, {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
 
@@ -177,6 +192,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     // 詞庫載入失敗時仍然啟用，但不攔任何鍵，避免使用者無法打字。
     engine_ = CoreEngine::Create();
     speech_.Reload();
+    ReloadToggleKey();
     ResetSpeechTracking();
     if (!engine_) Log(L"引擎未載入，輸入法將放行所有按鍵");
 
@@ -246,6 +262,7 @@ STDMETHODIMP TextService::Deactivate() {
     threadMgr_.Reset();
     clientId_ = TF_CLIENTID_NULL;
     shiftAlone_ = false;
+    capsAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -267,8 +284,10 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr*, ITfDocumentMgr*) {
         if (langBar_) langBar_->Refresh();
     }
     speech_.Reload();
+    ReloadToggleKey();
     ResetSpeechTracking();
     shiftAlone_ = false;
+    capsAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -318,10 +337,17 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wParam, LPARAM, BOOL
         return S_OK;
     }
     if (wParam == VK_SHIFT) {
-        shiftAlone_ = !CtrlOrAltDown();
+        shiftAlone_ = !capsToggle_ && !CtrlOrAltDown();
+        capsAlone_ = false;
         return S_OK;
     }
     shiftAlone_ = false;
+    if (wParam == VK_CAPITAL) {
+        // 按下不吃掉（大寫鎖定在這之前就已經被系統切換了），放開時才決定。按住不放的自動重複也一樣。
+        capsAlone_ = capsToggle_ && !CtrlOrAltDown() && !(GetKeyState(VK_SHIFT) & 0x8000);
+        return S_OK;
+    }
+    capsAlone_ = false;
     FcKey key;
     if (engine_ && KeyboardOpen() && TranslateVirtualKey(wParam, &key)) {
         *pfEaten = engine_->TestKey(key) ? TRUE : FALSE;
@@ -357,10 +383,16 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
         return S_OK;
     }
     if (wParam == VK_SHIFT) {
-        shiftAlone_ = !CtrlOrAltDown();
+        shiftAlone_ = !capsToggle_ && !CtrlOrAltDown();
+        capsAlone_ = false;
         return S_OK;
     }
     shiftAlone_ = false;
+    if (wParam == VK_CAPITAL) {
+        capsAlone_ = capsToggle_ && !CtrlOrAltDown() && !(GetKeyState(VK_SHIFT) & 0x8000);
+        return S_OK;
+    }
+    capsAlone_ = false;
     FcKey key;
     if (!engine_ || !pic || !KeyboardOpen() || !TranslateVirtualKey(wParam, &key)) return S_OK;
     const uint32_t modeBefore = ModeToConversion(engine_->Mode());
@@ -394,8 +426,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM, BOOL
 
 STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wParam, LPARAM, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
-    // 單按 Shift 放開時要吃掉這個 key up，TSF 才會呼叫 OnKeyUp。
-    *pfEaten = (wParam == VK_SHIFT && shiftAlone_ && engine_ && KeyboardOpen()) ? TRUE : FALSE;
+    // 單按 Shift（或 Caps Lock）放開時要吃掉這個 key up，TSF 才會呼叫 OnKeyUp。
+    *pfEaten = ((wParam == VK_SHIFT && shiftAlone_ && engine_ && KeyboardOpen()) ||
+                (wParam == VK_CAPITAL && CapsToggleReady()))
+                   ? TRUE
+                   : FALSE;
     return S_OK;
 }
 
@@ -407,7 +442,13 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext* pic, WPARAM wParam, LPARAM, BOOL* 
         shiftAlone_ = false;
         ToggleChinese(pic);
         *pfEaten = TRUE;
+    } else if (wParam == VK_CAPITAL && CapsToggleReady()) {
+        capsAlone_ = false;
+        RestoreCapsLock();
+        ToggleChinese(pic);
+        *pfEaten = TRUE;
     }
+    if (wParam == VK_CAPITAL) capsAlone_ = false;
     return S_OK;
     FC_COM_GUARD_END(S_OK)
 }
@@ -536,6 +577,39 @@ void TextService::ToggleFullWidth() {
     SyncModeToSystem();
 }
 
+void TextService::ReloadToggleKey() {
+    capsToggle_ = ReadUserOption(L"ToggleKey", 0) == 1;
+    if (!capsToggle_) capsAlone_ = false;
+}
+
+bool TextService::CapsToggleReady() const {
+    // 大寫鎖定原本是開的、這一下把它關掉：照系統原本的行為，不切換中英。
+    return capsToggle_ && capsAlone_ && engine_ && KeyboardOpen() && CapsLockOn();
+}
+
+void TextService::RestoreCapsLock() {
+    // 整合測試：不真的送鍵，只記下補送了幾次（環境變數 FANGCANG_TEST_CAPS_RESTORE）。
+    wchar_t buf[32];
+    DWORD n = GetEnvironmentVariableW(L"FANGCANG_TEST_CAPS_RESTORE", buf, ARRAYSIZE(buf));
+    if (n > 0 && n < ARRAYSIZE(buf)) {
+        swprintf_s(buf, L"%lu", wcstoul(buf, nullptr, 10) + 1);
+        SetEnvironmentVariableW(L"FANGCANG_TEST_CAPS_RESTORE", buf);
+        return;
+    }
+    // 在應用程式自己的行程裡補送，以系統管理員身分執行的程式也有效。
+    // 補送的 Caps Lock 按下時大寫鎖定已關，放開時 CapsToggleReady() 為假，不會再切換一次。
+    const WORD vk = ShiftTurnsOffCapsLock() ? VK_LSHIFT : VK_CAPITAL;
+    INPUT in[2] = {};
+    for (INPUT& i : in) {
+        i.type = INPUT_KEYBOARD;
+        i.ki.wVk = vk;
+        i.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        i.ki.dwExtraInfo = kFangCangInjected;
+    }
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    if (SendInput(2, in, sizeof(INPUT)) != 2) LogF(L"補送 Caps Lock 失敗（錯誤 %lu）", GetLastError());
+}
+
 namespace {
 enum ModeMenu : UINT {
     kMenuChinese = 1,
@@ -563,7 +637,9 @@ std::vector<LangBarMenuItem> TextService::ModeMenuItems() {
     speech_.Reload();
     const uint32_t mode = engine_ ? engine_->Mode() : 0;
     std::vector<LangBarMenuItem> items;
-    items.push_back({kMenuChinese, L"中文\tShift", (mode & FC_MODE_CHINESE) != 0, !engine_});
+    ReloadToggleKey();
+    items.push_back({kMenuChinese, capsToggle_ ? L"中文\tCaps Lock" : L"中文\tShift", (mode & FC_MODE_CHINESE) != 0,
+                     !engine_});
     items.push_back({kMenuFullWidth, L"全形\tShift+空白", (mode & FC_MODE_FULLWIDTH) != 0, !engine_});
     items.push_back({kMenuSpeech, std::wstring(L"打字發音") + HotkeyLabel(speech_.options().hotkey),
                      speech_.options().enabled, false});

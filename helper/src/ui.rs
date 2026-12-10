@@ -66,6 +66,8 @@ const ID_IDIOM_PREFIX: i32 = 118;
 const ID_SIMPLIFIED: i32 = 119;
 const ID_SIMPLIFIED_TW: i32 = 120;
 const ID_SIMPLIFIED_TRAD: i32 = 121;
+const ID_TOGGLE_LABEL: i32 = 122;
+const ID_TOGGLE: i32 = 123;
 const ID_WORDS_GROUP: i32 = 200;
 const ID_WORD_LABEL: i32 = 201;
 const ID_WORD: i32 = 202;
@@ -277,6 +279,8 @@ impl App {
         send(item(self.hwnd, ID_TABLES), CB_SETCURSEL, tables, 0);
         let quick = usize::from(settings::get(settings::QUICK) != 0);
         send(item(self.hwnd, ID_QUICK), CB_SETCURSEL, quick, 0);
+        let toggle = usize::from(settings::get(settings::TOGGLE_KEY) == 1);
+        send(item(self.hwnd, ID_TOGGLE), CB_SETCURSEL, toggle, 0);
         let tone = self
             .store
             .as_ref()
@@ -391,6 +395,12 @@ fn create_controls(hwnd: HWND) {
         let t = w(s);
         send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
     }
+    create_child(hwnd, "STATIC", "中英切換鍵：", 0, 0, ID_TOGGLE_LABEL);
+    let combo = create_child(hwnd, "COMBOBOX", "", dropdown, 0, ID_TOGGLE);
+    for s in ["單按 Shift", "單按 Caps Lock（Shift＋Caps Lock 為大寫鎖定）"] {
+        let t = w(s);
+        send(combo, CB_ADDSTRING, 0, t.as_ptr() as LPARAM);
+    }
     create_child(hwnd, "STATIC", "簡碼打詞的構詞規則：", 0, 0, ID_RULE_LABEL);
     let combo = create_child(hwnd, "COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL, 0, ID_RULE);
     for s in ["首尾四碼（例如 中文 = llyk）", "RIME 五碼構詞（例如 電腦 = mubvw）"] {
@@ -502,7 +512,7 @@ fn layout(hwnd: HWND) {
     // 選項群組。
     let inner = m + l.px(12);
     let mut y = m;
-    let opt_h = l.px(22) + row * 10 + (row + l.px(4)) * 4 + l.px(30) + row + l.px(8) + gap;
+    let opt_h = l.px(22) + row * 10 + (row + l.px(4)) * 5 + l.px(30) + row + l.px(8) + gap;
     place(ID_OPTIONS_GROUP, m, y, cw - 2 * m, opt_h);
     y += l.px(22);
     for id in [
@@ -522,7 +532,12 @@ fn layout(hwnd: HWND) {
         y += row;
     }
     let label_w = l.px(150);
-    for (label, combo) in [(ID_QUICK_LABEL, ID_QUICK), (ID_TABLES_LABEL, ID_TABLES), (ID_RULE_LABEL, ID_RULE)] {
+    for (label, combo) in [
+        (ID_QUICK_LABEL, ID_QUICK),
+        (ID_TABLES_LABEL, ID_TABLES),
+        (ID_TOGGLE_LABEL, ID_TOGGLE),
+        (ID_RULE_LABEL, ID_RULE),
+    ] {
         place(label, inner, y + l.px(4), label_w, row);
         place(combo, inner + label_w, y, l.px(300).min(cw - inner * 2 - label_w), l.px(200));
         y += row + l.px(4);
@@ -600,6 +615,10 @@ fn on_option(hwnd: HWND, id: i32) {
         ID_QUICK => {
             let sel = send(item(hwnd, ID_QUICK), CB_GETCURSEL, 0, 0);
             settings::set(settings::QUICK, u32::from(sel == 1))
+        }
+        ID_TOGGLE => {
+            let sel = send(item(hwnd, ID_TOGGLE), CB_GETCURSEL, 0, 0);
+            settings::set(settings::TOGGLE_KEY, u32::from(sel == 1))
         }
         _ => true,
     };
@@ -871,7 +890,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETMINMAXINFO => {
             let info = &mut *(lp as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 800 * dpi / 96 };
+            info.ptMinTrackSize = POINT { x: 560 * dpi / 96, y: 830 * dpi / 96 };
             0
         }
         WM_COMMAND => {
@@ -892,7 +911,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     on_option(hwnd, id)
                 }
-                ID_RULE | ID_TABLES | ID_QUICK if code == CBN_SELCHANGE => on_option(hwnd, id),
+                ID_RULE | ID_TABLES | ID_QUICK | ID_TOGGLE if code == CBN_SELCHANGE => on_option(hwnd, id),
                 ID_TONE if code == CBN_SELCHANGE => on_tone(hwnd),
                 ID_CLEAR_SYMBOLS => on_clear_symbols(hwnd),
                 ID_ADD => on_add(hwnd),
